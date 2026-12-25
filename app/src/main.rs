@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use evdev::{Device, uinput::VirtualDevice};
 
-use cli::Args;
+use cli::{Args, ScrollMode};
 use scroll::{Geometry, PenScroller, Settings};
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -27,8 +27,9 @@ fn main() -> Result<()> {
     let settings = Settings {
         button: args.button.key_code(),
         mm_per_notch: args.mm_per_notch,
-        natural: args.natural,
-        horizontal: args.horizontal,
+        natural: args.scroll_mode == ScrollMode::Natural,
+        vertical: args.scroll_axis.vertical(),
+        horizontal: args.scroll_axis.horizontal(),
     };
 
     loop {

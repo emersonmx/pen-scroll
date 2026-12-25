@@ -111,6 +111,7 @@ pub struct Settings {
     pub button: KeyCode,
     pub mm_per_notch: f64,
     pub natural: bool,
+    pub vertical: bool,
     pub horizontal: bool,
 }
 
@@ -129,6 +130,7 @@ pub struct PenScroller {
     geometry: Geometry,
     vertical: Axis,
     horizontal: Axis,
+    use_vertical: bool,
     use_horizontal: bool,
     x: i32,
     y: i32,
@@ -154,6 +156,7 @@ impl PenScroller {
                 RelativeAxisCode::REL_HWHEEL,
                 scale / geometry.x_resolution,
             ),
+            use_vertical: settings.vertical,
             use_horizontal: settings.horizontal,
             geometry,
             x: state.x,
@@ -228,7 +231,10 @@ impl PenScroller {
     }
 
     fn scroll(&mut self, dx: i32, dy: i32) -> Vec<InputEvent> {
-        let mut events = self.vertical.feed(dy);
+        let mut events = Vec::new();
+        if self.use_vertical {
+            events.extend(self.vertical.feed(dy));
+        }
         if self.use_horizontal {
             events.extend(self.horizontal.feed(dx));
         }
@@ -275,6 +281,7 @@ mod tests {
             button: KeyCode::BTN_STYLUS,
             mm_per_notch: 5.0,
             natural: false,
+            vertical: true,
             horizontal: false,
         }
     }
@@ -417,14 +424,14 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_movement_is_ignored_without_the_flag() {
+    fn horizontal_movement_is_ignored_when_off() {
         let mut s = scroller(settings());
         press(&mut s);
         assert!(frame(&mut s, &[abs(ABS_X, 900)]).is_empty());
     }
 
     #[test]
-    fn horizontal_movement_scrolls_with_the_flag() {
+    fn horizontal_movement_scrolls_when_on() {
         let mut s = scroller(Settings {
             horizontal: true,
             ..settings()
@@ -434,6 +441,18 @@ mod tests {
         assert_eq!(summary(&out), [(HWHEEL_HI, 120), (HWHEEL, 1)]);
         let out = frame(&mut s, &[abs(ABS_X, 800)]);
         assert_eq!(summary(&out), [(HWHEEL_HI, -120), (HWHEEL, -1)]);
+    }
+
+    #[test]
+    fn vertical_movement_is_ignored_when_off() {
+        let mut s = scroller(Settings {
+            vertical: false,
+            horizontal: true,
+            ..settings()
+        });
+        press(&mut s);
+        let out = frame(&mut s, &[abs(ABS_X, 850), abs(ABS_Y, 400)]);
+        assert_eq!(summary(&out), [(HWHEEL_HI, 120), (HWHEEL, 1)]);
     }
 
     #[test]

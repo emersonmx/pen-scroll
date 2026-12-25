@@ -22,6 +22,33 @@ impl Button {
     }
 }
 
+/// Which way the content scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScrollMode {
+    /// The content moves with the pen, as if dragged.
+    Natural,
+    /// The view moves with the pen: moving down scrolls down.
+    FollowPen,
+}
+
+/// Which axes scroll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScrollAxis {
+    Vertical,
+    Horizontal,
+    Both,
+}
+
+impl ScrollAxis {
+    pub fn vertical(self) -> bool {
+        self != ScrollAxis::Horizontal
+    }
+
+    pub fn horizontal(self) -> bool {
+        self != ScrollAxis::Vertical
+    }
+}
+
 /// Scroll by holding a Wacom pen button and moving the pen (Wayland).
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -39,13 +66,13 @@ pub struct Args {
     )]
     pub mm_per_notch: f64,
 
-    /// Drag the content with the pen.
-    #[arg(long)]
-    pub natural: bool,
+    /// Which way the content scrolls.
+    #[arg(long, value_enum, default_value_t = ScrollMode::Natural)]
+    pub scroll_mode: ScrollMode,
 
-    /// Also scroll sideways.
-    #[arg(long)]
-    pub horizontal: bool,
+    /// Which axes scroll.
+    #[arg(long, value_enum, default_value_t = ScrollAxis::Both)]
+    pub scroll_axis: ScrollAxis,
 
     /// Monitor aspect ratio.
     #[arg(
@@ -77,12 +104,12 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_prototype() {
+    fn uses_the_expected_defaults() {
         let args = parse(&[]).unwrap();
         assert_eq!(args.button, Button::Lower);
         assert_eq!(args.mm_per_notch, 5.0);
-        assert!(!args.natural);
-        assert!(!args.horizontal);
+        assert_eq!(args.scroll_mode, ScrollMode::Natural);
+        assert_eq!(args.scroll_axis, ScrollAxis::Both);
         assert_eq!(args.aspect, 16.0 / 9.0);
     }
 
@@ -93,16 +120,18 @@ mod tests {
             "upper",
             "--mm-per-notch",
             "2.5",
-            "--natural",
-            "--horizontal",
+            "--scroll-mode",
+            "follow-pen",
+            "--scroll-axis",
+            "vertical",
             "--aspect",
             "1.6",
         ])
         .unwrap();
         assert_eq!(args.button, Button::Upper);
         assert_eq!(args.mm_per_notch, 2.5);
-        assert!(args.natural);
-        assert!(args.horizontal);
+        assert_eq!(args.scroll_mode, ScrollMode::FollowPen);
+        assert_eq!(args.scroll_axis, ScrollAxis::Vertical);
         assert_eq!(args.aspect, 1.6);
     }
 
@@ -115,6 +144,24 @@ mod tests {
     #[test]
     fn rejects_unknown_button() {
         assert!(parse(&["--button", "middle"]).is_err());
+    }
+
+    #[test]
+    fn scroll_axis_selects_the_axes() {
+        let axes = |axis: ScrollAxis| (axis.vertical(), axis.horizontal());
+        assert_eq!(axes(ScrollAxis::Vertical), (true, false));
+        assert_eq!(axes(ScrollAxis::Horizontal), (false, true));
+        assert_eq!(axes(ScrollAxis::Both), (true, true));
+    }
+
+    #[test]
+    fn rejects_unknown_scroll_axis() {
+        assert!(parse(&["--scroll-axis", "diagonal"]).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_scroll_mode() {
+        assert!(parse(&["--scroll-mode", "sideways"]).is_err());
     }
 
     #[test]
