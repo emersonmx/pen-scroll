@@ -1,0 +1,7 @@
+{
+    "trailingComma": "all",
+    "semi": true,
+    "singleQuote": false,
+    "proseWrap": "always",
+    "plugins": ["prettier-plugin-toml"]
+}

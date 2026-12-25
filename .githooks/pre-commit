@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Whether any staged file (added, copied, modified or renamed) matches the
+# pathspecs. It only gates the steps below: each one runs on the whole project,
+# since the tools read the working tree, not the index.
+has_staged() {
+    ! git diff --cached --quiet --diff-filter=ACMR -- "$@"
+}
+
+status=0
+
+echo "[pre-commit] secrets: scan staged changes..."
+gitleaks git --pre-commit --staged --redact --verbose || status=1
+
+if has_staged '*.rs' Cargo.toml '*/Cargo.toml' Cargo.lock; then
+    echo "[pre-commit] rust: check format and static analysis..."
+    ./scripts/lint.sh || status=1
+
+    echo "[pre-commit] rust: run tests..."
+    cargo nextest run --workspace --no-tests pass || status=1
+fi
+
+if has_staged '*.md' '*.toml' '*.json' '*.yaml' 'supply-chain/*'; then
+    echo "[pre-commit] docs and config: check format..."
+    ./scripts/format.sh --check || status=1
+fi
+
+if has_staged Cargo.toml '*/Cargo.toml' Cargo.lock; then
+    echo "[pre-commit] rust: vet dependencies..."
+    cargo vet --locked || status=1
+fi
+
+exit "$status"
