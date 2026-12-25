@@ -46,6 +46,6 @@ vet:
 secrets:
     gitleaks git --redact --verbose
 
-# Remove build outputs
+# Remove build outputs, caches and node_modules/
 clean:
-    cargo clean
+    ./scripts/clean.sh
