@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Pen Scroll
+Comment=Scroll by holding a Wacom pen button and moving the pen
+Exec=pen-scroll
+TryExec=pen-scroll
+Icon=input-tablet
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+Keywords=wacom;tablet;stylus;pen;scroll;
+Actions=stop;
+
+[Desktop Action stop]
+Name=Stop
+Exec=pkill -x pen-scroll
