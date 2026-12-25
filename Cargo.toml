@@ -7,6 +7,10 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6", features = ["derive"] }
+evdev = "0.13.2"
+thiserror = "2.0.24"
 
 [profile.dev]
 opt-level = 1

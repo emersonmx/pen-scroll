@@ -4,3 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
+evdev.workspace = true
+thiserror.workspace = true
+
+[[bin]]
+name = "pen-scroll"
+path = "src/main.rs"
