@@ -10,6 +10,8 @@ evdev.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [[bin]]
 name = "pen-scroll"

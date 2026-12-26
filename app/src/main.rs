@@ -10,13 +10,16 @@ mod device;
 mod focus;
 mod scroll;
 
-use std::io;
+use std::env;
+use std::io::{self, IsTerminal};
 use std::thread::sleep;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use evdev::{Device, EventSummary, uinput::VirtualDevice};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
 
 use cli::Args;
 use config::Config;
@@ -24,8 +27,23 @@ use scroll::{Geometry, PenScroller};
 
 const RETRY: Duration = Duration::from_secs(2);
 
+/// Logs to stderr, at `info` unless `RUST_LOG` holds a valid filter.
+fn init_logging() {
+    let filter = env::var("RUST_LOG")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .and_then(|value| EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal())
+        .init();
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    init_logging();
     let config = Config::load()?;
     let aspect = config.resolve(&args, None).aspect;
     let mut mouse = device::create_mouse().context("cannot create the virtual mouse")?;
@@ -36,7 +54,7 @@ fn main() -> Result<()> {
             sleep(RETRY);
             continue;
         };
-        println!("Using {} ({})", pen.name(), pen.path.display());
+        info!(name = pen.name(), path = %pen.path.display(), "using pen");
         if let Some(error) = serve(
             &mut pen.device,
             &mut mouse,
@@ -45,7 +63,7 @@ fn main() -> Result<()> {
             aspect,
             &mut last_app,
         )? {
-            println!("Pen lost: {error}");
+            warn!(%error, "pen lost");
             sleep(RETRY);
         }
     }
@@ -83,7 +101,10 @@ fn serve(
                 let app = focus::focused_app();
                 scroller.configure(config.resolve(args, app.as_deref()).settings);
                 if app != *last_app {
-                    println!("App: {}", app.as_deref().unwrap_or("(none)"));
+                    info!(
+                        app = app.as_deref().unwrap_or("(none)"),
+                        "focused application changed"
+                    );
                     *last_app = app;
                 }
             }

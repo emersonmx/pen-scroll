@@ -60,6 +60,9 @@ It has no window. Start it from the applications or by running `pen-scroll`.
 Stop it with the **Stop** action in the icon's context menu, with Ctrl+C in the
 terminal, or with `pkill -x pen-scroll`.
 
+Messages go to stderr, at `info` level and above. Set `RUST_LOG`, for example
+`RUST_LOG=warn`, to change it; an unset, empty or invalid value means `info`.
+
 Run only one instance: with two, every movement scrolls twice. Nothing prevents
 a second one from starting. `pgrep -a pen-scroll` lists them.
 
@@ -136,8 +139,8 @@ To find an application's ID, run this and focus its window within 3 seconds:
 sleep 3; cat $XDG_RUNTIME_DIR/pen-scroll-focused-app
 ```
 
-`pen-scroll` also prints `App: <id>` when the button is pressed in a different
-application. Copy the ID exactly, inside quotes.
+`pen-scroll` also logs `focused application changed app="<id>"` when the button
+is pressed in a different application. Copy the ID exactly, inside quotes.
 
 The settings are chosen when the button is pressed and kept until the next
 press. The focused application counts, not the window under the pen: a press on
@@ -151,9 +154,9 @@ a window without the focus may use the settings of the previous application.
 With `No such device`, the kernel was probably updated without a reboot, and its
 modules can no longer be loaded: reboot.
 
-**Nothing happens, and no `Using ...` line is printed.** No pen was found. Check
-that the tablet is connected and that you can read `/dev/input/event*`. The
-program keeps looking every 2 seconds.
+**Nothing happens, and no `using pen` message is logged.** No pen was found.
+Check that the tablet is connected and that you can read `/dev/input/event*`.
+The program keeps looking every 2 seconds.
 
 **Scrolling reaches the wrong place.** Set `--aspect` to the monitor's ratio.
 Several monitors are not supported.
