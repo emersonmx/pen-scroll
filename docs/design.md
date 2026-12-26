@@ -89,9 +89,9 @@ arrives, so scrolling does not get stuck.
 
 ## The Python prototype
 
-The project started as `handle_scroll.py`, which is not in the repository. With
-the same simulated pen path, the first Rust version emitted exactly the same
-events. Differences since then:
+The project started as [`handle_scroll.py`](history/handle_scroll.py), kept as
+history and no longer updated. With the same simulated pen path, the first Rust
+version emitted exactly the same events. Differences since then:
 
 |                      | Prototype           | `pen-scroll`                          |
 | -------------------- | ------------------- | ------------------------------------- |
