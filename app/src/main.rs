@@ -5,6 +5,7 @@
 //! Assumes a single monitor.
 
 mod cli;
+mod config;
 mod device;
 mod scroll;
 
@@ -16,21 +17,17 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use evdev::{Device, uinput::VirtualDevice};
 
-use cli::{Args, ScrollMode};
+use cli::Args;
+use config::Config;
 use scroll::{Geometry, PenScroller, Settings};
 
 const RETRY: Duration = Duration::from_secs(2);
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let config = Config::load()?;
+    let resolved = config.resolve(&args, None);
     let mut mouse = device::create_mouse().context("cannot create the virtual mouse")?;
-    let settings = Settings {
-        button: args.button.key_code(),
-        mm_per_notch: args.mm_per_notch,
-        natural: args.scroll_mode == ScrollMode::Natural,
-        vertical: args.scroll_axis.vertical(),
-        horizontal: args.scroll_axis.horizontal(),
-    };
 
     loop {
         let Some(mut pen) = device::find_pen() else {
@@ -38,7 +35,12 @@ fn main() -> Result<()> {
             continue;
         };
         println!("Using {} ({})", pen.name(), pen.path.display());
-        if let Some(error) = serve(&mut pen.device, &mut mouse, settings, args.aspect)? {
+        if let Some(error) = serve(
+            &mut pen.device,
+            &mut mouse,
+            resolved.settings,
+            resolved.aspect,
+        )? {
             println!("Pen lost: {error}");
             sleep(RETRY);
         }

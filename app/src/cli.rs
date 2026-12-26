@@ -2,12 +2,14 @@
 
 use clap::{Parser, ValueEnum};
 use evdev::KeyCode;
+use serde::Deserialize;
 
-const DEFAULT_MM_PER_NOTCH: f64 = 5.0;
-const DEFAULT_ASPECT: f64 = 16.0 / 9.0;
+pub const DEFAULT_MM_PER_NOTCH: f64 = 5.0;
+pub const DEFAULT_ASPECT: f64 = 16.0 / 9.0;
 
 /// Which pen button scrolls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Button {
     Lower,
     Upper,
@@ -23,7 +25,8 @@ impl Button {
 }
 
 /// Which way the content scrolls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ScrollMode {
     /// The content moves with the pen, as if dragged.
     Natural,
@@ -32,7 +35,8 @@ pub enum ScrollMode {
 }
 
 /// Which axes scroll.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ScrollAxis {
     Vertical,
     Horizontal,
@@ -53,46 +57,48 @@ impl ScrollAxis {
 #[derive(Debug, Parser)]
 #[command(version, about)]
 pub struct Args {
-    /// Pen button that scrolls.
-    #[arg(long, value_enum, default_value_t = Button::Lower)]
-    pub button: Button,
+    #[arg(long, value_enum, help = "Pen button that scrolls [default: lower]")]
+    pub button: Option<Button>,
 
-    /// Pen travel for one wheel notch; lower is faster.
     #[arg(
         long,
         value_parser = positive_float,
-        default_value_t = DEFAULT_MM_PER_NOTCH,
+        help = "Pen travel for one wheel notch; lower is faster [default: 5]",
         value_name = "MM"
     )]
-    pub mm_per_notch: f64,
+    pub mm_per_notch: Option<f64>,
 
-    /// Which way the content scrolls.
-    #[arg(long, value_enum, default_value_t = ScrollMode::Natural)]
-    pub scroll_mode: ScrollMode,
+    #[arg(
+        long,
+        value_enum,
+        help = "Which way the content scrolls [default: natural]"
+    )]
+    pub scroll_mode: Option<ScrollMode>,
 
-    /// Which axes scroll.
-    #[arg(long, value_enum, default_value_t = ScrollAxis::Both)]
-    pub scroll_axis: ScrollAxis,
+    #[arg(long, value_enum, help = "Which axes scroll [default: both]")]
+    pub scroll_axis: Option<ScrollAxis>,
 
-    /// Monitor aspect ratio.
     #[arg(
         long,
         value_parser = positive_float,
-        default_value_t = DEFAULT_ASPECT,
-        hide_default_value = true,
         help = "Monitor aspect ratio [default: 16/9]",
         value_name = "RATIO"
     )]
-    pub aspect: f64,
+    pub aspect: Option<f64>,
 }
 
-fn positive_float(text: &str) -> Result<f64, String> {
-    let value: f64 = text.parse().map_err(|error| format!("{error}"))?;
+/// Checks a number that must be finite and greater than zero. Shared by the
+/// command line and the configuration file.
+pub fn positive(value: f64) -> Result<f64, String> {
     if value.is_finite() && value > 0.0 {
         Ok(value)
     } else {
         Err("must be a finite number greater than zero".to_owned())
     }
+}
+
+fn positive_float(text: &str) -> Result<f64, String> {
+    positive(text.parse().map_err(|error| format!("{error}"))?)
 }
 
 #[cfg(test)]
@@ -104,13 +110,13 @@ mod tests {
     }
 
     #[test]
-    fn uses_the_expected_defaults() {
+    fn leaves_unset_options_empty() {
         let args = parse(&[]).unwrap();
-        assert_eq!(args.button, Button::Lower);
-        assert_eq!(args.mm_per_notch, 5.0);
-        assert_eq!(args.scroll_mode, ScrollMode::Natural);
-        assert_eq!(args.scroll_axis, ScrollAxis::Both);
-        assert_eq!(args.aspect, 16.0 / 9.0);
+        assert_eq!(args.button, None);
+        assert_eq!(args.mm_per_notch, None);
+        assert_eq!(args.scroll_mode, None);
+        assert_eq!(args.scroll_axis, None);
+        assert_eq!(args.aspect, None);
     }
 
     #[test]
@@ -128,11 +134,11 @@ mod tests {
             "1.6",
         ])
         .unwrap();
-        assert_eq!(args.button, Button::Upper);
-        assert_eq!(args.mm_per_notch, 2.5);
-        assert_eq!(args.scroll_mode, ScrollMode::FollowPen);
-        assert_eq!(args.scroll_axis, ScrollAxis::Vertical);
-        assert_eq!(args.aspect, 1.6);
+        assert_eq!(args.button, Some(Button::Upper));
+        assert_eq!(args.mm_per_notch, Some(2.5));
+        assert_eq!(args.scroll_mode, Some(ScrollMode::FollowPen));
+        assert_eq!(args.scroll_axis, Some(ScrollAxis::Vertical));
+        assert_eq!(args.aspect, Some(1.6));
     }
 
     #[test]
