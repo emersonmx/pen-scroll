@@ -48,6 +48,9 @@ does the same with `REL_HWHEEL_HI_RES` and `REL_HWHEEL`. Fractions carry over to
 the next movement, so slow movements are not lost, and are dropped on a new
 press.
 
+Each batch of events must end with one `SYN_REPORT`. The evdev crate's
+`VirtualDevice::emit` adds it, so the code does not send its own.
+
 ## From tablet to screen
 
 GNOME's `keep-aspect` setting crops the tablet area to the monitor's shape. The
