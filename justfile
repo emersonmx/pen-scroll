@@ -2,7 +2,7 @@
 default:
     just --list
 
-# Check required tools, enable the git hooks and install the cargo tools
+# Check required tools, enable the git hooks and install the dependencies
 setup:
     ./scripts/setup.sh
 

@@ -20,6 +20,7 @@ function check_tools() {
     local missing=0
     check_tool gitleaks "https://github.com/gitleaks/gitleaks#installing" || missing=1
     check_tool cargo "https://www.rust-lang.org/tools/install" || missing=1
+    check_tool pnpm "https://pnpm.io/installation" || missing=1
 
     if ((missing)); then
         exit 1
@@ -54,6 +55,8 @@ function install_dependencies() {
     install_cargo_tool cargo-nextest
     install_cargo_tool cargo-audit
     install_cargo_tool cargo-vet
+
+    pnpm install --frozen-lockfile
 }
 
 function install_cargo_tool() {
