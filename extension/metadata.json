@@ -1,0 +1,6 @@
+{
+    "uuid": "pen-scroll@emersonmx",
+    "name": "pen-scroll",
+    "description": "Tells pen-scroll which application has the focus.",
+    "shell-version": ["51"]
+}

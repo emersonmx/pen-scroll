@@ -18,6 +18,7 @@ use crate::scroll::Settings;
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Config {
+    enabled: Option<bool>,
     button: Option<Button>,
     #[serde(default, deserialize_with = "positive_number")]
     aspect: Option<f64>,
@@ -33,6 +34,7 @@ pub struct Config {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct AppConfig {
+    enabled: Option<bool>,
     #[serde(default, deserialize_with = "positive_number")]
     mm_per_notch: Option<f64>,
     scroll_mode: Option<ScrollMode>,
@@ -107,6 +109,10 @@ impl Config {
             .or(section.and_then(|section| section.scroll_axis))
             .or(self.scroll_axis)
             .unwrap_or(ScrollAxis::Both);
+        let enabled = section
+            .and_then(|section| section.enabled)
+            .or(self.enabled)
+            .unwrap_or(true);
         let button = args.button.or(self.button).unwrap_or(Button::Lower);
 
         Resolved {
@@ -116,6 +122,7 @@ impl Config {
                 natural: scroll_mode == ScrollMode::Natural,
                 vertical: scroll_axis.vertical(),
                 horizontal: scroll_axis.horizontal(),
+                enabled,
             },
             aspect: args.aspect.or(self.aspect).unwrap_or(DEFAULT_ASPECT),
         }
@@ -232,6 +239,32 @@ mod tests {
         let resolved = config.resolve(&args(&[]), None);
         assert_eq!(resolved.settings.mm_per_notch, 5.0);
         assert_eq!(resolved.aspect, 2.0);
+    }
+
+    #[test]
+    fn enabled_defaults_to_true_and_follows_the_precedence() {
+        let enabled = |text: &str, app: Option<&str>| {
+            parse(text)
+                .unwrap()
+                .resolve(&args(&[]), app)
+                .settings
+                .enabled
+        };
+        assert!(enabled("", None));
+        assert!(!enabled("enabled = false", None));
+        let top_true = "enabled = true\n[apps.a]\nenabled = false";
+        assert!(enabled(top_true, None));
+        assert!(!enabled(top_true, Some("a")));
+        let top_false = "enabled = false\n[apps.a]\nenabled = true";
+        assert!(!enabled(top_false, None));
+        assert!(enabled(top_false, Some("a")));
+        assert!(!enabled(top_false, Some("other")));
+    }
+
+    #[test]
+    fn rejects_a_non_boolean_enabled() {
+        assert!(parse("enabled = \"no\"").is_err());
+        assert!(parse("[apps.a]\nenabled = 0").is_err());
     }
 
     #[test]

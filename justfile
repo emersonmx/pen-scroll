@@ -18,7 +18,7 @@ run:
 watch *ARGS:
     bacon {{ ARGS }}
 
-# Apply clippy fixes and format Rust, Markdown, TOML, JSON, YAML and supply-chain/ files
+# Apply clippy fixes and format Rust, Markdown, TOML, JSON, YAML, JavaScript and supply-chain/ files
 format:
     ./scripts/format.sh --write
 

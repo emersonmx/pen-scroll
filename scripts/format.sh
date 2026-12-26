@@ -68,7 +68,7 @@ function run_prettier() {
     pnpm exec prettier \
         "$1" \
         --no-error-on-unmatched-pattern \
-        "**/*.{md,toml,json,yaml}"
+        "**/*.{md,toml,json,yaml,js}"
 }
 
 # With --locked, it reports badly formatted files instead of rewriting them.

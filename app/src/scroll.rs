@@ -113,6 +113,8 @@ pub struct Settings {
     pub natural: bool,
     pub vertical: bool,
     pub horizontal: bool,
+    /// When false, presses of the button are ignored.
+    pub enabled: bool,
 }
 
 /// Pen state when the scroller starts.
@@ -132,6 +134,7 @@ pub struct PenScroller {
     horizontal: Axis,
     use_vertical: bool,
     use_horizontal: bool,
+    enabled: bool,
     x: i32,
     y: i32,
     held: bool,
@@ -141,23 +144,14 @@ pub struct PenScroller {
 
 impl PenScroller {
     pub fn new(geometry: Geometry, settings: Settings, state: PenState) -> Self {
-        // Wheel up is positive, while the tablet's Y axis grows downwards.
-        let sign = if settings.natural { -1 } else { 1 };
-        let scale = f64::from(sign * UNITS_PER_NOTCH) / settings.mm_per_notch;
+        let (vertical, horizontal) = axes(&geometry, &settings);
         Self {
             button: settings.button,
-            vertical: Axis::new(
-                RelativeAxisCode::REL_WHEEL_HI_RES,
-                RelativeAxisCode::REL_WHEEL,
-                -scale / geometry.y_resolution,
-            ),
-            horizontal: Axis::new(
-                RelativeAxisCode::REL_HWHEEL_HI_RES,
-                RelativeAxisCode::REL_HWHEEL,
-                scale / geometry.x_resolution,
-            ),
+            vertical,
+            horizontal,
             use_vertical: settings.vertical,
             use_horizontal: settings.horizontal,
+            enabled: settings.enabled,
             geometry,
             x: state.x,
             y: state.y,
@@ -165,6 +159,15 @@ impl PenScroller {
             in_range: state.in_range,
             last: None,
         }
+    }
+
+    /// Applies new settings to the axes, dropping any movement carried over.
+    /// The button is kept, since it is the same for every application.
+    pub fn configure(&mut self, settings: Settings) {
+        (self.vertical, self.horizontal) = axes(&self.geometry, &settings);
+        self.use_vertical = settings.vertical;
+        self.use_horizontal = settings.horizontal;
+        self.enabled = settings.enabled;
     }
 
     /// Feeds one pen event and returns the events to send to the virtual
@@ -196,7 +199,7 @@ impl PenScroller {
     }
 
     fn frame(&mut self) -> Vec<InputEvent> {
-        if !(self.held && self.in_range) {
+        if !(self.enabled && self.held && self.in_range) {
             self.last = None;
             return Vec::new();
         }
@@ -242,6 +245,24 @@ impl PenScroller {
     }
 }
 
+fn axes(geometry: &Geometry, settings: &Settings) -> (Axis, Axis) {
+    // Wheel up is positive, while the tablet's Y axis grows downwards.
+    let sign = if settings.natural { -1 } else { 1 };
+    let scale = f64::from(sign * UNITS_PER_NOTCH) / settings.mm_per_notch;
+    (
+        Axis::new(
+            RelativeAxisCode::REL_WHEEL_HI_RES,
+            RelativeAxisCode::REL_WHEEL,
+            -scale / geometry.y_resolution,
+        ),
+        Axis::new(
+            RelativeAxisCode::REL_HWHEEL_HI_RES,
+            RelativeAxisCode::REL_HWHEEL,
+            scale / geometry.x_resolution,
+        ),
+    )
+}
+
 fn relative(code: RelativeAxisCode, value: i32) -> InputEvent {
     InputEvent::new(EventType::RELATIVE.0, code.0, value)
 }
@@ -283,6 +304,7 @@ mod tests {
             natural: false,
             vertical: true,
             horizontal: false,
+            enabled: true,
         }
     }
 
@@ -663,6 +685,93 @@ mod tests {
         assert_eq!(
             Geometry::new(&ok, &zero, 1.0),
             Err(GeometryError::InvalidMaximum("Y"))
+        );
+    }
+
+    #[test]
+    fn configure_changes_the_speed() {
+        let mut s = scroller(settings());
+        s.configure(Settings {
+            mm_per_notch: 10.0,
+            ..settings()
+        });
+        press(&mut s);
+        // 100 steps per notch now.
+        assert_eq!(
+            summary(&frame(&mut s, &[abs(ABS_Y, 400)])),
+            [(WHEEL_HI, 60)]
+        );
+    }
+
+    #[test]
+    fn configure_changes_the_direction() {
+        let mut s = scroller(settings());
+        s.configure(Settings {
+            natural: true,
+            ..settings()
+        });
+        press(&mut s);
+        let out = frame(&mut s, &[abs(ABS_Y, 500)]);
+        assert_eq!(summary(&out), [(WHEEL_HI, 120), (WHEEL, 1)]);
+    }
+
+    #[test]
+    fn configure_changes_the_axes() {
+        let mut s = scroller(settings());
+        s.configure(Settings {
+            vertical: false,
+            horizontal: true,
+            ..settings()
+        });
+        press(&mut s);
+        let out = frame(&mut s, &[abs(ABS_X, 850), abs(ABS_Y, 400)]);
+        assert_eq!(summary(&out), [(HWHEEL_HI, 120), (HWHEEL, 1)]);
+    }
+
+    #[test]
+    fn configure_drops_movement_from_the_previous_settings() {
+        let mut s = scroller(settings());
+        press(&mut s);
+        // 48 units of vertical movement carried over.
+        assert_eq!(
+            summary(&frame(&mut s, &[abs(ABS_Y, 430)])),
+            [(WHEEL_HI, 48)]
+        );
+        s.configure(settings());
+        // 72 more would complete a notch if the old 48 were still there.
+        assert_eq!(
+            summary(&frame(&mut s, &[abs(ABS_Y, 400)])),
+            [(WHEEL_HI, 72)]
+        );
+    }
+
+    #[test]
+    fn a_disabled_press_emits_nothing() {
+        let mut s = scroller(Settings {
+            enabled: false,
+            ..settings()
+        });
+        assert!(frame(&mut s, &[key(KeyCode::BTN_STYLUS, 1)]).is_empty());
+        assert!(frame(&mut s, &[abs(ABS_Y, 400)]).is_empty());
+    }
+
+    #[test]
+    fn the_next_press_works_again_without_leftover_movement() {
+        let mut s = scroller(Settings {
+            enabled: false,
+            ..settings()
+        });
+        frame(&mut s, &[key(KeyCode::BTN_STYLUS, 1)]);
+        frame(&mut s, &[abs(ABS_Y, 400)]);
+        frame(&mut s, &[key(KeyCode::BTN_STYLUS, 0)]);
+        s.configure(settings());
+        // The pen is at y = 400 now: the mouse goes there, with no scroll.
+        let out = frame(&mut s, &[key(KeyCode::BTN_STYLUS, 1)]);
+        assert_eq!(summary(&out), [(ABS_X, 32768), (ABS_Y, 29127)]);
+        // 20 steps is 48 units, with nothing carried over.
+        assert_eq!(
+            summary(&frame(&mut s, &[abs(ABS_Y, 380)])),
+            [(WHEEL_HI, 48)]
         );
     }
 }

@@ -10,6 +10,7 @@ Scroll by holding a Wacom pen button and moving the pen, on GNOME/Wayland.
 - `docs/development.md`: setup, commands, dependencies and tests.
 - `docs/history/`: the original Python prototype. Do not update it.
 - `app/`: the Rust crate, which builds the `pen-scroll` binary.
+- `extension/`: the GNOME Shell extension that reports the focused application.
 - `justfile` and `scripts/`: every project command; `just check` runs all
   checks.
 

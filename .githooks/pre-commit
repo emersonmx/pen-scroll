@@ -24,7 +24,7 @@ if has_staged '*.rs' Cargo.toml '*/Cargo.toml' Cargo.lock; then
     cargo nextest run --workspace --no-tests pass || status=1
 fi
 
-if has_staged '*.md' '*.toml' '*.json' '*.yaml' 'supply-chain/*'; then
+if has_staged '*.md' '*.toml' '*.json' '*.yaml' '*.js' 'supply-chain/*'; then
     echo "[pre-commit] docs and config: check format..."
     ./scripts/format.sh --check || status=1
 fi

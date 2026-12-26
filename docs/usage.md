@@ -29,11 +29,29 @@ To start it at login:
 install -Dm644 desktop/pen-scroll.desktop ~/.config/autostart/pen-scroll.desktop
 ```
 
-To uninstall (the package is named `app`):
+### GNOME Shell extension
+
+Only needed for settings per application. It supports GNOME Shell 51:
+
+```zsh
+mkdir -p ~/.local/share/gnome-shell/extensions
+cp -rT extension ~/.local/share/gnome-shell/extensions/pen-scroll@emersonmx
+```
+
+Log out and back in, so GNOME finds it, then enable it:
+
+```zsh
+gnome-extensions enable pen-scroll@emersonmx
+```
+
+### Uninstalling
+
+The package is named `app`:
 
 ```zsh
 cargo uninstall --root ~/.local app
 rm -f ~/.local/share/applications/pen-scroll.desktop ~/.config/autostart/pen-scroll.desktop
+gnome-extensions uninstall pen-scroll@emersonmx
 ```
 
 ## Starting and stopping
@@ -83,10 +101,6 @@ file and the line.
 
 `aspect` is also accepted at the top of the file.
 
-An `[apps."<id>"]` section accepts `mm-per-notch`, `scroll-mode` and
-`scroll-axis`. **Sections are checked but have no effect yet:** switching by
-focused application is still being developed.
-
 Each value is chosen on its own, from the first place that sets it:
 
 1. the command line;
@@ -96,6 +110,38 @@ Each value is chosen on its own, from the first place that sets it:
 
 An option on the command line therefore applies to every application, while the
 values it does not set still come from the file.
+
+### Settings per application
+
+An `[apps."<id>"]` section applies while that application has the focus. It
+accepts `enabled`, `mm-per-notch`, `scroll-mode` and `scroll-axis`; `button` and
+`aspect` are the same for every application. This needs the
+[GNOME Shell extension](#gnome-shell-extension). Without it, only the top of the
+file is used.
+
+With `enabled = false`, the button does nothing in `pen-scroll`; GNOME still
+handles it as usual. It is also accepted at the top of the file, to scroll only
+in chosen applications:
+
+```toml
+enabled = false
+
+[apps."org.gnome.TextEditor"]
+enabled = true
+```
+
+To find an application's ID, run this and focus its window within 3 seconds:
+
+```zsh
+sleep 3; cat $XDG_RUNTIME_DIR/pen-scroll-focused-app
+```
+
+`pen-scroll` also prints `App: <id>` when the button is pressed in a different
+application. Copy the ID exactly, inside quotes.
+
+The settings are chosen when the button is pressed and kept until the next
+press. The focused application counts, not the window under the pen: a press on
+a window without the focus may use the settings of the previous application.
 
 ## Troubleshooting
 
@@ -111,6 +157,10 @@ program keeps looking every 2 seconds.
 
 **Scrolling reaches the wrong place.** Set `--aspect` to the monitor's ratio.
 Several monitors are not supported.
+
+**The settings of an application are not used.** Check that the extension is
+active with `gnome-extensions info pen-scroll@emersonmx`, that the ID matches,
+and that `pen-scroll` was restarted after the file changed.
 
 **The button also pastes text or opens links.** GNOME maps the button to a
 middle click by itself, and `pen-scroll` does not block it. See

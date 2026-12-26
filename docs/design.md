@@ -25,13 +25,15 @@ virtual mouse fails, the program ends.
 
 ## Modules
 
-| File in `app/src/` | Role                                                         |
-| ------------------ | ------------------------------------------------------------ |
-| `main.rs`          | Main loop; finds the pen again after a disconnect            |
-| `cli.rs`           | Command-line options                                         |
-| `config.rs`        | Configuration file and the precedence of the values          |
-| `device.rs`        | Finds and reads the pen, creates the virtual mouse           |
-| `scroll.rs`        | Pen events in, mouse events out; no I/O, so it can be tested |
+| File in `app/src/`       | Role                                                         |
+| ------------------------ | ------------------------------------------------------------ |
+| `main.rs`                | Main loop; finds the pen again after a disconnect            |
+| `cli.rs`                 | Command-line options                                         |
+| `config.rs`              | Configuration file and the precedence of the values          |
+| Settings per application | no                                                           | yes |
+| `device.rs`              | Finds and reads the pen, creates the virtual mouse           |
+| `focus.rs`               | Reads the focused application                                |
+| `scroll.rs`              | Pen events in, mouse events out; no I/O, so it can be tested |
 
 ## From millimeters to wheel events
 
@@ -66,6 +68,22 @@ latter was not confirmed.
 Grabbing would hide the button from GNOME and allow stopping the cursor, but
 every stroke would have to go through a virtual tablet that preserves pressure,
 tilt and mapping. A bug would then affect drawing, not only scrolling.
+
+### The focused application comes from a file
+
+Wayland does not tell a program which application has the focus, and GNOME
+restricts that information to its own components. A small GNOME Shell extension,
+in `extension/`, writes the application's ID to
+`$XDG_RUNTIME_DIR/pen-scroll-focused-app` on every focus change, and
+`pen-scroll` reads it when the scroll button is pressed.
+
+Only the current value matters, not each change, so a file is enough. A socket
+or D-Bus would need another thread and handling for either side starting first.
+The file is in memory and replaced atomically, so reading it is fast and never
+gives a partial ID. If it is missing, the general settings apply.
+
+The ID is the name of the application's `.desktop` file, or the window's class
+when there is none.
 
 ### Middle click
 
