@@ -44,14 +44,22 @@ millimeter. The kernel defines a wheel notch as 120 high-resolution units:
 units = steps × 120 / (mm-per-notch × resolution)
 ```
 
-Each movement emits whole units as `REL_WHEEL_HI_RES`, plus one `REL_WHEEL` for
-each full notch, for programs that only understand notches. The horizontal axis
-does the same with `REL_HWHEEL_HI_RES` and `REL_HWHEEL`. Fractions carry over to
-the next movement, so slow movements are not lost, and are dropped on a new
-press.
+Movement is held until it reaches 4 units (about 0.17 mm of pen travel at the
+default 5 mm per notch). Then all its whole units are emitted as
+`REL_WHEEL_HI_RES`, plus one `REL_WHEEL` for each full notch, for programs that
+only understand notches. The horizontal axis does the same with
+`REL_HWHEEL_HI_RES` and `REL_HWHEEL`. What is not emitted carries over to the
+next movement, so slow movements are not lost, and is dropped on a new press.
 
-Each batch of events must end with one `SYN_REPORT`. The evdev crate's
-`VirtualDevice::emit` adds it, so the code does not send its own.
+Each movement is sent as two frames, one `SYN_REPORT` each: the first has 1 unit
+in the movement's direction, the second the remaining units and the notch, if
+any. With both axes, the first frame has 1 unit of each axis that emits and the
+second the rest of both. The total is the same as in one frame. Moving the mouse
+to the pen on a press is a single frame.
+
+Each frame must end with one `SYN_REPORT`. The evdev crate's
+`VirtualDevice::emit` adds it, so the code does not send its own: each frame is
+one call.
 
 ## From tablet to screen
 
@@ -101,6 +109,23 @@ found so far, none of them in the project:
 GNOME draws a cursor for the pen and another for the mouse. An input device
 cannot choose its cursor's look, so `pen-scroll` cannot change it. The mouse
 cursor stays where the last scroll started.
+
+### Each movement is two frames
+
+Xwayland shows the pen and the mouse to X11 clients as two devices of the same
+master pointer. The pen is not grabbed, so its motion and the wheel events
+alternate, and each alternation sends the client a device change. Chromium 126
+(the Steam client's interface, for one) reacts by discarding the next scroll
+event of the device, which only records the valuator's position. With pen motion
+between all wheel frames, every one was discarded and nothing scrolled. Newer
+Chromium no longer does that, and native Wayland applications are not affected.
+
+So each movement is sent as two frames: the first, with 1 unit, is what old
+Chromium discards, and the second scrolls. Other applications get the same total
+as before. That is why movement waits for 4 units (a single unit would be lost
+entirely), and why no frame ever has a zero unit or one against the direction,
+since libinput restarts its accumulation when the direction changes. Not
+confirmed with the pen yet.
 
 ### Lost events
 

@@ -108,10 +108,10 @@ fn serve(
                     *last_app = app;
                 }
             }
-            let out = scroller.handle(event);
-            if !out.is_empty() {
+            // Each frame is its own `emit`, so it ends with its own `SYN_REPORT`.
+            for frame in scroller.handle(event) {
                 mouse
-                    .emit(&out)
+                    .emit(&frame)
                     .context("cannot send events to the virtual mouse")?;
             }
         }
