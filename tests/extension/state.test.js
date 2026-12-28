@@ -8,7 +8,8 @@ import {
 import { assert, assertEquals, run, test } from "./harness.js";
 
 const FILE =
-    "pid=3563\nbutton=button\nstylus=178128ad\nenabled=true\n" +
+    "pid=3563\nbutton=button\nstylus=178128ad\n" +
+    "default-stylus=default-056a:0392\nenabled=true\n" +
     "restore-interval=2\nexcept=org.kde.krita\nexcept=blender\n";
 
 function without(key) {
@@ -22,6 +23,7 @@ test("parses a valid file", () => {
         pid: 3563,
         button: "button",
         stylus: "178128ad",
+        defaultStylus: "default-056a:0392",
         enabled: true,
         restoreInterval: 2,
         except: ["org.kde.krita", "blender"],
@@ -38,6 +40,30 @@ test("parses the secondary button, a default stylus and enabled=false", () => {
     assertEquals(state.enabled, false);
     assertEquals(state.restoreInterval, 7);
     assertEquals(state.except, []);
+});
+
+test("the default stylus is null when it is missing or invalid", () => {
+    const files = [
+        without("default-stylus"),
+        FILE.replace("default-stylus=default-056a:0392", "default-stylus="),
+        FILE.replace("default-056a:0392", "default-56a:392"),
+        FILE.replace("default-056a:0392", "178128ad"),
+        FILE.replace("default-056a:0392", "default-056A:0392"),
+    ];
+    for (const file of files) {
+        const state = parseState(file);
+        assertEquals(state.defaultStylus, null, file);
+        // The rest of the file is still valid.
+        assertEquals(state.stylus, "178128ad", file);
+    }
+});
+
+test("the default stylus may equal the stylus", () => {
+    const state = parseState(
+        FILE.replace("stylus=178128ad", "stylus=default-056a:0392"),
+    );
+    assertEquals(state.stylus, "default-056a:0392");
+    assertEquals(state.defaultStylus, "default-056a:0392");
 });
 
 test("restore-interval falls back to the default", () => {

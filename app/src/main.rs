@@ -10,6 +10,7 @@ mod click;
 mod config;
 mod device;
 mod focus;
+mod instance;
 mod scroll;
 
 use std::env;
@@ -48,6 +49,8 @@ fn main() -> Result<()> {
     init_logging();
     let config = Config::load()?;
     let aspect = config.resolve(&args, None).aspect;
+    // Held until the program ends; bound to a name so it is not dropped here.
+    let _lock = instance::acquire()?;
     let mut mouse = device::create_mouse().context("cannot create the virtual mouse")?;
     let mut last_app = None;
 
@@ -113,6 +116,7 @@ fn serve(
                 button_state::publish(&button_state::State {
                     button,
                     stylus: button_state::stylus_id(value, vendor, product),
+                    default_stylus: button_state::default_stylus_id(vendor, product),
                     enabled,
                     restore_interval: resolved.restore_interval,
                     except: &except,

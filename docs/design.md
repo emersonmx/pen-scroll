@@ -31,6 +31,18 @@ it looks like a regular mouse with a wheel.
 If the pen disconnects, the program looks for it again every 2 seconds. If the
 virtual mouse fails, the program ends.
 
+### A single instance
+
+Two instances would scroll twice, and each would click, so the second one is
+refused. Before creating the virtual mouse, `main` takes an exclusive lock
+(`File::try_lock` of the standard library, no new dependency) on
+`$XDG_RUNTIME_DIR/pen-scroll-lock` and holds it until it ends; the kernel
+releases it even after a crash, so a leftover file does no harm. The file is
+never truncated or deleted, because the lock is on the file itself. If another
+process holds the lock, the program fails with `pen-scroll is already running`.
+If there is no runtime directory, or the file cannot be opened or locked for
+another reason, it warns and goes on: the scroll works without the lock.
+
 ## Modules
 
 | File in `app/src/` | Role                                                         |
@@ -42,6 +54,7 @@ virtual mouse fails, the program ends.
 | `focus.rs`         | Reads the focused application; paths in `$XDG_RUNTIME_DIR`   |
 | `button_state.rs`  | Writes the state file that the extension reads               |
 | `click.rs`         | Reads which click to emit, as written by the extension       |
+| `instance.rs`      | The lock that allows a single instance                       |
 | `scroll.rs`        | Pen events in, mouse events out; no I/O, so it can be tested |
 
 | File in `extension/` | Role                                                            |
@@ -148,6 +161,16 @@ upper button) of `org.gnome.desktop.peripherals.tablet.stylus`, at
 `lookup_tool_settings`. Only `pen-scroll` can see the serial, so it publishes
 it.
 
+There are two entries, though, and both are suppressed. On one machine the
+kernel's serial was `178128ad`, but mutter 51.2 saw the tool with serial 0 (it
+announces `hardware_serial(0, 0)` on Wayland), so it read `default-056a:0392`,
+and the middle click still reached the applications next to `pen-scroll`'s own.
+Why mutter sees 0 is not known. Since `pen-scroll` cannot tell which entry
+mutter reads, it publishes both (`stylus` and `default-stylus`) and the
+extension suppresses both. mutter drops a button whose action is `keybinding`,
+so suppressing the entry it reads is enough, and the other one is harmless. When
+`stylus` is itself the default entry, there is only one.
+
 Since GNOME decides without knowing whether the pen moved, it suppresses the
 click always, and `pen-scroll` clicks by itself when the gesture is a quick
 click, from the virtual mouse, which already has the three buttons. So a quick
@@ -157,20 +180,23 @@ where `enabled = false`, for example in a drawing program that uses the button.
 
 #### Files
 
-| File                                            | Who writes it | What for                                                           |
-| ----------------------------------------------- | ------------- | ------------------------------------------------------------------ |
-| `$XDG_RUNTIME_DIR/pen-scroll-focused-app`       | extension     | The focused application, read on each press                        |
-| `$XDG_RUNTIME_DIR/pen-scroll-state`             | pen-scroll    | `pid`, `button`, `stylus`, `enabled`, `restore-interval`, `except` |
-| `$XDG_RUNTIME_DIR/pen-scroll-click`             | extension     | `middle`, `right` or `default`: the click to emit; absent if off   |
-| `$XDG_STATE_HOME/pen-scroll/stylus-backup.json` | extension     | The original values, to restore them (`~/.local/state` by default) |
+| File                                                    | Who writes it | What for                                                                             |
+| ------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------------ |
+| `$XDG_RUNTIME_DIR/pen-scroll-focused-app`               | extension     | The focused application, read on each press                                          |
+| `$XDG_RUNTIME_DIR/pen-scroll-state`                     | pen-scroll    | `pid`, `button`, `stylus`, `default-stylus`, `enabled`, `restore-interval`, `except` |
+| `$XDG_RUNTIME_DIR/pen-scroll-click`                     | extension     | `middle`, `right` or `default`: the click to emit; absent if off                     |
+| `$XDG_STATE_HOME/pen-scroll/stylus-backup.json`         | extension     | The original values of the serial's entry (`~/.local/state` by default)              |
+| `$XDG_STATE_HOME/pen-scroll/stylus-default-backup.json` | extension     | The original values of the default entry                                             |
 
-The state file has one `key=value` per line. `enabled` is the general value, and
-there is an `except` line for each application where it is the opposite; both
-come from the same resolution as the scroll itself, so command-line options
-count. An application ID with a line break is skipped with a warning. The file
-is written when the stylus is first known, and again when it changes, and it
-outlives the program: a process is `pen-scroll` when `/proc/<pid>/comm` says so.
-When it restarts it replaces the file, which the extension notices.
+The state file has one `key=value` per line. `default-stylus` is always there,
+even when equal to `stylus`; an extension that finds it missing or invalid uses
+only `stylus`. `enabled` is the general value, and there is an `except` line for
+each application where it is the opposite; both come from the same resolution as
+the scroll itself, so command-line options count. An application ID with a line
+break is skipped with a warning. The file is written when the stylus is first
+known, and again when it changes, and it outlives the program: a process is
+`pen-scroll` when `/proc/<pid>/comm` says so. When it restarts it replaces the
+file, which the extension notices.
 
 #### What the extension does
 
@@ -181,26 +207,46 @@ on in the focused application, and restores otherwise. Only the actions
 `middle`, `right` and `default` are touched; with any other (back, forward,
 shortcut, switch monitor) nothing changes.
 
-Suppressing: save the backup, write the empty shortcut, then the action, then
+Suppressing: save the backups, write the empty shortcut, then the action, then
 write `pen-scroll-click`. Restoring: delete `pen-scroll-click`, write the action
 back, then the shortcut, apply, and only then delete the backup. A value that
-was never set (`null` in the backup) is reset, not copied.
+was never set (`null` in the backup) is reset, not copied. Each entry has its
+own backup, in the same format and with the same rules; `StylusBackup` handles
+one entry, and `ButtonSuppressor` coordinates the two and the click.
 
 - The backup holds the user's values, is written atomically and durably before
   any change, and is never overwritten while it exists. If it cannot be written,
   nothing changes. If it cannot be read or does not make sense, nothing is
   suppressed and an error is logged, so the only copy of the original is not
   lost.
-- `pen-scroll-click` comes from the backup, never from the settings, which
+- `pen-scroll-click` comes from the backups, never from the settings, which
   already hold the changed value. `pen-scroll` clicks only while it exists,
   because otherwise GNOME would also click, and the click would be doubled.
+- All or nothing: the original action of each wanted entry (from its backup, or
+  else from the settings, or else the schema's default) has to be `middle`,
+  `right` or `default`, and its keys writable. Otherwise no entry is suppressed,
+  and any already suppressed is restored, since mutter's entry is unknown. This
+  is checked before anything is written.
+- `pen-scroll-click` exists only while every wanted entry is suppressed without
+  error. It is deleted before anything is restored or left half-done, and
+  written last: a missing click is better than a doubled one. If the originals
+  differ, the one the user set explicitly wins over one left unset, and the
+  serial's wins if both are set.
+- A backup of the serial's file that holds the default entry (from a version
+  that knew only one) is restored before the default slot suppresses it;
+  otherwise it would save the suppressed values as the original. If that restore
+  fails, the path is not suppressed from the other slot. A backup that cannot be
+  read, in either file, stops all new suppression.
 - A backup for another stylus or button is restored before the new one is
   suppressed.
 - If the settings are no longer the extension's, the user changed them, for
   example in GNOME Settings. The new value is respected: the backup is dropped
   and nothing is restored. The next suppression backs up the new value. The
   periodic check does not suppress again by itself, which avoids a fight while
-  GNOME Settings is open.
+  GNOME Settings is open. When the user changed only one entry, the click is
+  gone, so the periodic check restores the other entry too and stops, instead of
+  flapping every `restore-interval` seconds; the next focus or state change
+  suppresses both again.
 
 | Failure                                 | Who restores                                                    |
 | --------------------------------------- | --------------------------------------------------------------- |
@@ -209,8 +255,10 @@ was never set (`null` in the backup) is reset, not copied.
 | GNOME Shell crashes, or the power fails | `enable()`, at the next login                                   |
 | The extension was removed after a crash | By hand: see [Usage](usage.md#restoring-the-pen-button-by-hand) |
 
-`enable()` finds a backup left behind and adopts it if the suppression is still
-wanted, or restores it.
+`enable()` finds the backups left behind and adopts them if the suppression is
+still wanted, or restores them. A backup of the serial's file from a version
+with one entry is adopted unchanged. `disable()` restores both entries, and a
+failure in one does not stop the other.
 
 #### Limits
 
@@ -223,8 +271,9 @@ wanted, or restores it.
 - The quick click comes out on release, from the virtual mouse. Its accuracy
   depends on how the pen maps to the screen (`--aspect`), which is not confirmed
   (see above): on small links, check.
-- Confirmed by hand with the pen on GNOME Shell 51.2. The automated tests use
-  simulated events and the memory backend of GSettings.
+- Confirmed by hand with the pen on GNOME Shell 51.2: a quick click clicks once,
+  and the end of a scroll does not click. The automated tests use simulated
+  events and the memory backend of GSettings.
 
 ### Two cursors
 

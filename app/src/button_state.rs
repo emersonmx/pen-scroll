@@ -20,6 +20,9 @@ pub struct State<'a> {
     pub button: KeyCode,
     /// The stylus, as GNOME names it in its settings; see `stylus_id`.
     pub stylus: String,
+    /// The entry that GNOME uses for a stylus without a serial, which mutter
+    /// may read instead of `stylus`; see `default_stylus_id`.
+    pub default_stylus: String,
     /// Whether the scroll is on, apart from the applications in `except`.
     pub enabled: bool,
     /// Seconds between the extension's checks that the program is alive.
@@ -28,14 +31,22 @@ pub struct State<'a> {
     pub except: &'a [String],
 }
 
-/// The name that GNOME's mutter gives a stylus in its settings: the tool's
+/// The name that GNOME's mutter gives a stylus without a serial in its
+/// settings: the tablet's vendor and product.
+pub fn default_stylus_id(vendor: u16, product: u16) -> String {
+    format!("default-{vendor:04x}:{product:04x}")
+}
+
+/// The name that the kernel's serial leads to in GNOME's settings: the tool's
 /// serial in lower-case hexadecimal, or, when it has none (0 or 1), the
-/// tablet's vendor and product. The serial is a signed number in evdev and an
-/// unsigned one in mutter.
+/// default entry. The serial is a signed number in evdev and an unsigned one
+/// in mutter. Mutter may still see another serial than the kernel's (on one
+/// machine it sees 0 where the kernel reports a real one), which is why the
+/// state file also carries `default_stylus_id`.
 pub fn stylus_id(serial: i32, vendor: u16, product: u16) -> String {
     let serial = serial as u32;
     if serial <= 1 {
-        format!("default-{vendor:04x}:{product:04x}")
+        default_stylus_id(vendor, product)
     } else {
         format!("{serial:x}")
     }
@@ -52,9 +63,11 @@ fn button_name(button: KeyCode) -> &'static str {
 
 fn render(pid: u32, state: &State) -> String {
     let mut text = format!(
-        "pid={pid}\nbutton={}\nstylus={}\nenabled={}\nrestore-interval={}\n",
+        "pid={pid}\nbutton={}\nstylus={}\ndefault-stylus={}\nenabled={}\n\
+         restore-interval={}\n",
         button_name(state.button),
         state.stylus,
+        state.default_stylus,
         state.enabled,
         state.restore_interval,
     );
@@ -101,6 +114,7 @@ mod tests {
         State {
             button: KeyCode::BTN_STYLUS,
             stylus: "178128ad".into(),
+            default_stylus: "default-056a:0392".into(),
             enabled: true,
             restore_interval: 2,
             except,
@@ -112,8 +126,8 @@ mod tests {
         let except = ["org.kde.krita".to_owned(), "blender".to_owned()];
         assert_eq!(
             render(3563, &state(&except)),
-            "pid=3563\nbutton=button\nstylus=178128ad\nenabled=true\nrestore-interval=2\n\
-             except=org.kde.krita\nexcept=blender\n"
+            "pid=3563\nbutton=button\nstylus=178128ad\ndefault-stylus=default-056a:0392\n\
+             enabled=true\nrestore-interval=2\nexcept=org.kde.krita\nexcept=blender\n"
         );
     }
 
@@ -124,7 +138,8 @@ mod tests {
         upper.enabled = false;
         assert_eq!(
             render(1, &upper),
-            "pid=1\nbutton=secondary-button\nstylus=178128ad\nenabled=false\nrestore-interval=2\n"
+            "pid=1\nbutton=secondary-button\nstylus=178128ad\ndefault-stylus=default-056a:0392\n\
+             enabled=false\nrestore-interval=2\n"
         );
     }
 
@@ -140,6 +155,18 @@ mod tests {
         assert_eq!(stylus_id(0, 0x056a, 0x0392), "default-056a:0392");
         assert_eq!(stylus_id(1, 0x056a, 0x0392), "default-056a:0392");
         assert_eq!(stylus_id(1, 0x1, 0x2), "default-0001:0002");
+    }
+
+    #[test]
+    fn the_default_entry_is_published_even_when_it_is_the_stylus() {
+        let mut same = state(&[]);
+        same.stylus = stylus_id(0, 0x056a, 0x0392);
+        same.default_stylus = default_stylus_id(0x056a, 0x0392);
+        let text = render(1, &same);
+        assert!(
+            text.contains("stylus=default-056a:0392\ndefault-stylus=default-056a:0392\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -161,7 +188,7 @@ mod tests {
             text.ends_with("restore-interval=2\nexcept=good\n"),
             "{text}"
         );
-        assert_eq!(text.lines().count(), 6);
+        assert_eq!(text.lines().count(), 7);
     }
 
     #[test]

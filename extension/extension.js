@@ -3,14 +3,15 @@
 //
 // It also keeps the pen button from sending a middle click where pen-scroll
 // scrolls, by changing the button's action in the GNOME settings while
-// pen-scroll is running there (see backup.js), and restores it otherwise.
+// pen-scroll is running there, in both settings entries that GNOME may use for
+// the pen (see backup.js), and restores it otherwise.
 
 import GLib from "gi://GLib";
 import Gio from "gi://Gio";
 import Shell from "gi://Shell";
 import { Extension } from "resource:///org/gnome/shell/extensions/extension.js";
 
-import { StylusBackup } from "./backup.js";
+import { ButtonSuppressor } from "./backup.js";
 import {
     DEFAULT_RESTORE_INTERVAL,
     isPenScroll,
@@ -22,18 +23,20 @@ const FOCUSED_APP = "pen-scroll-focused-app";
 const STATE = "pen-scroll-state";
 const CLICK = "pen-scroll-click";
 const BACKUP = "stylus-backup.json";
+const DEFAULT_BACKUP = "stylus-default-backup.json";
 
 export default class PenScrollExtension extends Extension {
     enable() {
         const runtime = GLib.get_user_runtime_dir();
         this._path = GLib.build_filenamev([runtime, FOCUSED_APP]);
         this._statePath = GLib.build_filenamev([runtime, STATE]);
-        this._backup = new StylusBackup({
-            backupPath: GLib.build_filenamev([
-                GLib.get_user_state_dir(),
-                "pen-scroll",
-                BACKUP,
-            ]),
+        const stateDir = GLib.build_filenamev([
+            GLib.get_user_state_dir(),
+            "pen-scroll",
+        ]);
+        this._backup = new ButtonSuppressor({
+            backupPath: GLib.build_filenamev([stateDir, BACKUP]),
+            defaultBackupPath: GLib.build_filenamev([stateDir, DEFAULT_BACKUP]),
             clickPath: GLib.build_filenamev([runtime, CLICK]),
             log: {
                 error: (message) => console.error(message),
@@ -108,7 +111,11 @@ export default class PenScrollExtension extends Extension {
             const alive = state !== null && this._isAlive(state.pid);
             const wanted =
                 alive && scrollActive(state, this._focusedApp())
-                    ? { stylus: state.stylus, button: state.button }
+                    ? {
+                          stylus: state.stylus,
+                          defaultStylus: state.defaultStylus,
+                          button: state.button,
+                      }
                     : null;
             const result = this._backup.apply(wanted, { resuppress });
             // The periodic check only runs while a change is in place. It

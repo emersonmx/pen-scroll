@@ -68,8 +68,12 @@ terminal, or with `pkill -x pen-scroll`.
 Messages go to stderr, at `info` level and above. Set `RUST_LOG`, for example
 `RUST_LOG=warn`, to change it; an unset, empty or invalid value means `info`.
 
-Run only one instance: with two, every movement scrolls twice. Nothing prevents
-a second one from starting. `pgrep -a pen-scroll` lists them.
+Only one instance runs: a second one fails with `pen-scroll is already running`,
+because two would scroll and click twice. The lock is
+`$XDG_RUNTIME_DIR/pen-scroll-lock`, and it is released when the program ends,
+even after a crash. Without a usable `XDG_RUNTIME_DIR`, or if the file cannot be
+locked, it only warns and starts anyway, so `pgrep -a pen-scroll` shows whether
+there are two.
 
 ## Options
 
@@ -192,7 +196,9 @@ It only changes a button whose action is middle click, right click or the
 default. When `pen-scroll` ends, when the extension is disabled, when the
 application has `enabled = false` and at the next login after a crash, the
 original value is restored. The original is saved before any change in
-`~/.local/state/pen-scroll/stylus-backup.json` (or under `$XDG_STATE_HOME`).
+`~/.local/state/pen-scroll/stylus-backup.json` and `stylus-default-backup.json`
+(or under `$XDG_STATE_HOME`): GNOME may read the button from the entry of the
+pen's serial or from the tablet's default entry, so both are changed.
 
 If you change the button's action yourself, in GNOME Settings, the new value is
 kept.
@@ -210,16 +216,19 @@ Limits:
 ### Restoring the pen button by hand
 
 If the extension was removed after a crash, and the button still does nothing,
-read the backup and restore the values it holds. This prints it:
+read the backups and restore the values they hold. There are up to two, one for
+each entry that was changed. This prints them:
 
 ```zsh
 cat ~/.local/state/pen-scroll/stylus-backup.json
+cat ~/.local/state/pen-scroll/stylus-default-backup.json
 ```
 
-It has the `path` of the stylus, the `button` (`button` or `secondary-button`),
-and the `action` and `keybinding` to restore, where `null` means the key was
-never set. Then, for the lower button (use the `secondary-` keys for the other),
-with the `path` from the file:
+Each has the `path` of the stylus, the `button` (`button` or
+`secondary-button`), and the `action` and `keybinding` to restore, where `null`
+means the key was never set. Then, for each file that exists, for the lower
+button (use the `secondary-` keys for the other), with the `path` from that
+file:
 
 ```zsh
 schema=org.gnome.desktop.peripherals.tablet.stylus:/org/gnome/desktop/peripherals/stylus/178128ad/
@@ -228,13 +237,21 @@ gsettings reset $schema button-keybinding
 rm ~/.local/state/pen-scroll/stylus-backup.json
 ```
 
-Use `gsettings set $schema button-keybinding '<value>'` instead of `reset` when
+For the other file, the path ends in `default-056a:0392/` (with your tablet's
+vendor and product) and the file to remove is `stylus-default-backup.json`. Use
+`gsettings set $schema button-keybinding '<value>'` instead of `reset` when
 `keybinding` is not `null`, and `reset` instead of `set` for the action when it
 is `null`. Remove `$XDG_RUNTIME_DIR/pen-scroll-click` too, if it exists.
 
 ## Troubleshooting
 
-**It scrolls twice as much as it should.** Two instances are running. Stop one.
+**`pen-scroll is already running`.** Another instance holds the lock. Look for
+it with `pgrep -a pen-scroll`, and stop it (for example with
+`pkill -x pen-scroll`) if you want to start another.
+
+**It scrolls twice as much as it should.** Two instances are running, which
+happens only if the lock could not be taken (a warning at startup says so). Stop
+one.
 
 **`cannot create the virtual mouse`.** Check the write access to `/dev/uinput`.
 With `No such device`, the kernel was probably updated without a reboot, and its
@@ -265,7 +282,13 @@ when it comes into range. Errors of the extension are in
 **A quick click does nothing, or clicks twice.** It does nothing when the
 extension is not suppressing the button; it clicks twice if both GNOME and
 `pen-scroll` click, which means that `pen-scroll-click` exists while GNOME still
-handles the button. Restart the extension (log out and in).
+handles the button. Check with
+`dconf dump /org/gnome/desktop/peripherals/stylus/` that both `button-action`
+entries (the serial's and `default-<vendor>:<product>`) are `'keybinding'` while
+`pen-scroll` scrolls; the extension needs a `pen-scroll` that publishes
+`default-stylus`, so install both from the same version. Restart the extension
+(log out and in). Two running instances of `pen-scroll` also click twice, which
+the lock prevents.
 
 **It scrolls late, or a click scrolls.** Adjust `click-timeout` and
 `click-distance`. `--click-timeout 0` scrolls at once.

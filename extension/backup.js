@@ -6,6 +6,11 @@
 // event, so the desktop no longer turns it into a click. The original values
 // are saved in a backup file before any change, and everything restores from
 // that file alone.
+//
+// Mutter may read the button from either of two entries: the stylus's serial,
+// or the default entry of the tablet (when it sees no serial). `StylusBackup`
+// handles one entry, and `ButtonSuppressor` handles both, together with the
+// click file that tells pen-scroll which click to send.
 
 import GLib from "gi://GLib";
 import Gio from "gi://Gio";
@@ -62,94 +67,200 @@ function writeFile(path, text, durable) {
     GLib.file_set_contents_full(path, text, flags, 0o600);
 }
 
+/** What `StylusBackup.settle` found; the fields left out are the defaults. */
+function settled(fields = {}) {
+    return {
+        // A backup in place, for the wanted entry, with our values.
+        held: false,
+        backup: null,
+        userChanged: false,
+        // The user changed it, and the check must not suppress it again.
+        skip: false,
+        error: false,
+        // The backup file is unusable, so which entry it holds is unknown.
+        corrupt: false,
+        // The path whose values could not be put back.
+        stuckPath: null,
+        ...fields,
+    };
+}
+
+/** One settings entry of a stylus, with its own backup file. */
 export class StylusBackup {
     /**
      * @param {object} options
      * @param {string} options.backupPath Where the original values are saved.
-     * @param {string} options.clickPath Where the click for pen-scroll goes.
      * @param {(path: string) => Gio.Settings} [options.createSettings]
      * @param {{error: Function, warn: Function}} [options.log]
      */
     constructor({
         backupPath,
-        clickPath,
         createSettings = defaultCreateSettings,
         log = { error: console.error, warn: console.warn },
     }) {
         this._backupPath = backupPath;
-        this._clickPath = clickPath;
         this._createSettings = createSettings;
         this._log = log;
     }
 
     /**
-     * Makes the settings match what is wanted.
+     * Puts the backup in place, if any, in line with what is wanted: restores
+     * it when it is for another entry or button, and drops it when it is
+     * pointless or the user changed the values since.
      *
-     * @param {{stylus: string, button: string} | null} desired The button to
-     *   suppress, or `null` to restore everything.
-     * @param {object} [options]
-     * @param {boolean} [options.resuppress] Whether to suppress again right
-     *   after finding that the user changed the value. A periodic check passes
+     * @param {{path: string, button: string} | null} target The entry to
+     *   suppress, or `null` when this one is not wanted.
+     * @param {boolean} resuppress Whether to suppress again right after
+     *   finding that the user changed the value. A periodic check passes
      *   `false`, so it never fights the user, for example while GNOME Settings
      *   is open.
-     * @returns {{active: boolean, userChanged: boolean, error: boolean}}
-     *   `active` is true while the settings hold the changed values.
      */
-    apply(desired, { resuppress = true } = {}) {
-        const target = desired && {
-            ...desired,
-            path: settingsPath(desired.stylus),
-        };
-        let userChanged = false;
+    settle(target, resuppress) {
         const read = this._readBackup();
-
+        if (read.status === "none") return settled();
         if (read.status === "corrupt") {
             this._log.error(
                 `pen-scroll: ${this._backupPath} is unusable, so the pen ` +
                     `button is left alone. Fix or delete it: ${read.reason}`,
             );
-            return { active: false, userChanged, error: true };
+            return settled({ error: true, corrupt: true });
         }
 
-        if (read.status === "ok") {
-            const backup = read.backup;
-            const settings = this._createSettings(backup.path);
-            const state = this._classify(settings, backup);
-            const same =
-                target &&
-                target.path === backup.path &&
-                target.button === backup.button;
-
-            if (state === "user") {
-                // The user changed it while it was suppressed: respect that.
-                userChanged = true;
-                this._forget();
-                if (!resuppress)
-                    return { active: false, userChanged, error: false };
-            } else if (state === "original") {
-                // Saved, but never changed.
-                this._forget();
-            } else if (same) {
-                return this._enforce(settings, backup);
-            } else {
-                // Another stylus or button: put it back first.
-                this._removeClick();
-                if (!this._restoreValues(settings, backup))
-                    return { active: true, userChanged, error: true };
-                this._removeBackup();
-            }
+        const backup = read.backup;
+        const settings = this._createSettings(backup.path);
+        const state = this._classify(settings, backup);
+        if (state === "user") {
+            // The user changed it while it was suppressed: respect that.
+            this._removeBackup();
+            return settled({
+                userChanged: true,
+                skip: target !== null && !resuppress,
+            });
         }
-
-        if (!target) {
-            this._removeClick();
-            return { active: false, userChanged, error: false };
+        if (state === "original") {
+            // Saved, but never changed.
+            this._removeBackup();
+            return settled();
         }
-        return this._suppress(target, userChanged);
+        if (
+            target &&
+            target.path === backup.path &&
+            target.button === backup.button
+        )
+            return settled({ held: true, backup });
+
+        // Another stylus or button, or no longer wanted: put it back.
+        if (!this._restoreValues(settings, backup))
+            return settled({ error: true, stuckPath: backup.path });
+        this._removeBackup();
+        return settled();
     }
 
     /** Whether a usable backup exists, which means a change is in place. */
     isChanged() {
         return this._readBackup().status === "ok";
+    }
+
+    /** Whether a backup file exists, usable or not. */
+    hasBackupFile() {
+        return exists(this._backupPath);
+    }
+
+    /**
+     * The backup, when the settings hold exactly our values for `target`, or
+     * `null`.
+     */
+    heldFor(target) {
+        const read = this._readBackup();
+        if (read.status !== "ok") return null;
+        const backup = read.backup;
+        if (backup.path !== target.path || backup.button !== target.button)
+            return null;
+        const settings = this._createSettings(backup.path);
+        return this._classify(settings, backup) === "ours" ? backup : null;
+    }
+
+    /**
+     * What the click and the keys are for `target`. The original action comes
+     * from `backup` when there is one, because the settings already hold the
+     * changed value, and from the settings otherwise. A key the user never set
+     * has the schema's default.
+     *
+     * @returns {{click: string | null, explicit: boolean, writable: boolean}}
+     *   `explicit` is whether the user set the action.
+     */
+    inspect(target, backup) {
+        const keys = KEYS[target.button];
+        const settings = this._createSettings(target.path);
+        const action = backup
+            ? backup.action
+            : userValue(settings, keys.action);
+        const effective =
+            action ?? settings.get_default_value(keys.action).deepUnpack();
+        return {
+            click: clickFor(effective),
+            explicit: action !== null,
+            writable:
+                backup !== null ||
+                (settings.is_writable(keys.action) &&
+                    settings.is_writable(keys.keybinding)),
+        };
+    }
+
+    /**
+     * Saves the original values of `target`, without changing the settings.
+     *
+     * @returns The backup, or `null` when it could not be saved.
+     */
+    prepare(target) {
+        const keys = KEYS[target.button];
+        const settings = this._createSettings(target.path);
+        const backup = {
+            path: target.path,
+            button: target.button,
+            action: userValue(settings, keys.action),
+            keybinding: userValue(settings, keys.keybinding),
+        };
+        // Never overwrite a backup: it holds the only copy of the original.
+        if (exists(this._backupPath)) {
+            this._log.error(`pen-scroll: ${this._backupPath} already exists`);
+            return null;
+        }
+        try {
+            writeFile(this._backupPath, JSON.stringify(backup, null, 2), true);
+        } catch (error) {
+            this._log.error(
+                `pen-scroll: cannot save ${this._backupPath}, so the pen ` +
+                    `button is left alone: ${error}`,
+            );
+            return null;
+        }
+        return backup;
+    }
+
+    /**
+     * Suppresses the button: backup in place and settings are ours or
+     * interrupted, so this finishes the change. The backup stays if it fails,
+     * and the next evaluation restores from it.
+     *
+     * @returns {boolean} Whether the settings are changed.
+     */
+    enforce(backup) {
+        const keys = KEYS[backup.button];
+        const settings = this._createSettings(backup.path);
+        try {
+            // The shortcut first: while the action is still the original, an
+            // empty shortcut does nothing.
+            if (userValue(settings, keys.keybinding) !== "")
+                settings.set_string(keys.keybinding, "");
+            if (userValue(settings, keys.action) !== "keybinding")
+                settings.set_string(keys.action, "keybinding");
+            Gio.Settings.sync();
+        } catch (error) {
+            this._log.error(`pen-scroll: cannot change the settings: ${error}`);
+            return false;
+        }
+        return true;
     }
 
     // Reads the backup file: `none`, `ok` with its contents, or `corrupt`.
@@ -201,93 +312,6 @@ export class StylusBackup {
         return "user";
     }
 
-    // Backup in place and settings are ours or interrupted: finish the change.
-    // The click always comes from the backup, never from the settings, which
-    // already hold the changed value.
-    _enforce(settings, backup) {
-        const keys = KEYS[backup.button];
-        try {
-            if (userValue(settings, keys.keybinding) !== "")
-                settings.set_string(keys.keybinding, "");
-            if (userValue(settings, keys.action) !== "keybinding")
-                settings.set_string(keys.action, "keybinding");
-            Gio.Settings.sync();
-            this._writeClick(this._clickOf(settings, backup));
-        } catch (error) {
-            this._log.error(`pen-scroll: cannot change the settings: ${error}`);
-            return { active: true, userChanged: false, error: true };
-        }
-        return { active: true, userChanged: false, error: false };
-    }
-
-    _suppress(target, userChanged) {
-        const keys = KEYS[target.button];
-        const settings = this._createSettings(target.path);
-        const none = (error) => ({ active: false, userChanged, error });
-
-        const action = userValue(settings, keys.action);
-        const effective =
-            action ?? settings.get_default_value(keys.action).deepUnpack();
-        const click = clickFor(effective);
-        if (click === null) {
-            // Back, forward, a shortcut...: not ours to change.
-            this._removeClick();
-            return none(false);
-        }
-        if (
-            !settings.is_writable(keys.action) ||
-            !settings.is_writable(keys.keybinding)
-        ) {
-            this._log.warn("pen-scroll: the button settings are locked");
-            return none(false);
-        }
-
-        const backup = {
-            path: target.path,
-            button: target.button,
-            action,
-            keybinding: userValue(settings, keys.keybinding),
-        };
-        // Never overwrite a backup: it holds the only copy of the original.
-        if (exists(this._backupPath)) {
-            this._log.error(`pen-scroll: ${this._backupPath} already exists`);
-            return none(true);
-        }
-        try {
-            writeFile(this._backupPath, JSON.stringify(backup, null, 2), true);
-        } catch (error) {
-            this._log.error(
-                `pen-scroll: cannot save ${this._backupPath}, so the pen ` +
-                    `button is left alone: ${error}`,
-            );
-            return none(true);
-        }
-
-        try {
-            // The shortcut first: while the action is still the original, an
-            // empty shortcut does nothing.
-            settings.set_string(keys.keybinding, "");
-            settings.set_string(keys.action, "keybinding");
-            Gio.Settings.sync();
-            this._writeClick(this._clickOf(settings, backup));
-        } catch (error) {
-            this._log.error(`pen-scroll: cannot change the settings: ${error}`);
-            // The backup stays, and the next evaluation restores from it.
-            return { active: true, userChanged, error: true };
-        }
-        return { active: true, userChanged, error: false };
-    }
-
-    // The click of the original action. A key the user never set has the
-    // schema's default.
-    _clickOf(settings, backup) {
-        const keys = KEYS[backup.button];
-        const action =
-            backup.action ??
-            settings.get_default_value(keys.action).deepUnpack();
-        return clickFor(action);
-    }
-
     // The action goes first, so the button is back to what it was before the
     // empty shortcut stops mattering. `null` means the user never set the key.
     _restoreValues(settings, backup) {
@@ -310,15 +334,240 @@ export class StylusBackup {
         }
     }
 
-    // Drops the backup and the click without touching the settings.
-    _forget() {
-        this._removeClick();
+    /** Drops the backup, without touching the settings. */
+    discard() {
         this._removeBackup();
     }
 
+    _removeBackup() {
+        try {
+            removeFile(this._backupPath);
+        } catch (error) {
+            this._log.error(
+                `pen-scroll: cannot delete ${this._backupPath}: ${error}`,
+            );
+        }
+    }
+}
+
+/**
+ * Suppresses the pen button in both entries that mutter may read, and tells
+ * pen-scroll which click to send in their place.
+ *
+ * The click file exists only while every wanted entry is suppressed without
+ * error, because a click that nothing else produces is better than two. It is
+ * removed before anything is restored or left half-done, and written last.
+ * Either every wanted entry is suppressed or none is: mutter's choice of entry
+ * is not known, and the one it does not read must not hold back the other.
+ */
+export class ButtonSuppressor {
+    /**
+     * @param {object} options
+     * @param {string} options.backupPath Backup of the serial's entry.
+     * @param {string} options.defaultBackupPath Backup of the default entry.
+     * @param {string} options.clickPath Where the click for pen-scroll goes.
+     * @param {(path: string) => Gio.Settings} [options.createSettings]
+     * @param {{error: Function, warn: Function}} [options.log]
+     */
+    constructor({
+        backupPath,
+        defaultBackupPath,
+        clickPath,
+        createSettings = defaultCreateSettings,
+        log = { error: console.error, warn: console.warn },
+    }) {
+        const options = { createSettings, log };
+        // The serial's entry first: it wins when the originals differ.
+        this._slots = [
+            new StylusBackup({ backupPath, ...options }),
+            new StylusBackup({ backupPath: defaultBackupPath, ...options }),
+        ];
+        this._clickPath = clickPath;
+        this._log = log;
+    }
+
+    /**
+     * Makes the settings match what is wanted.
+     *
+     * @param {{stylus: string, defaultStylus: string | null, button: string}
+     *   | null} desired The button to suppress, or `null` to restore
+     *   everything.
+     * @param {object} [options]
+     * @param {boolean} [options.resuppress] Whether to suppress again right
+     *   after finding that the user changed a value; see `StylusBackup.settle`.
+     *   When the user changed only one entry, a periodic check restores the
+     *   other, so that nothing is suppressed without its click, and the check
+     *   stops until something else asks for a change.
+     * @returns {{active: boolean, userChanged: boolean, error: boolean}}
+     *   `active` is true while any entry holds the changed values.
+     */
+    apply(desired, { resuppress = true } = {}) {
+        const wants = this._wants(desired);
+        const indexes = [0, 1].filter((i) => wants[i]);
+
+        // Everything is in place already: only the click may be missing.
+        const click = this._steadyClick(wants, indexes);
+        if (click !== null) return this._publish(click);
+
+        this._removeClick();
+        return this._change(wants, indexes, resuppress);
+    }
+
+    /** Whether any entry holds changed values. */
+    isChanged() {
+        return this._slots.some((slot) => slot.isChanged());
+    }
+
+    // The entries to suppress, in the order of `_slots`, or `null` for the
+    // ones that are not wanted. A serial that is the default entry has only
+    // the default slot.
+    _wants(desired) {
+        if (!desired) return [null, null];
+        const target = (stylus) =>
+            stylus
+                ? {
+                      stylus,
+                      button: desired.button,
+                      path: settingsPath(stylus),
+                  }
+                : null;
+        const fallback = desired.defaultStylus ?? null;
+        if (fallback && desired.stylus === fallback)
+            return [null, target(fallback)];
+        return [target(desired.stylus), target(fallback)];
+    }
+
+    // The click, when every wanted entry is suppressed and no other holds a
+    // backup, so there is nothing to change. `null` otherwise.
+    _steadyClick(wants, indexes) {
+        if (indexes.length === 0) return null;
+        const held = indexes.map((i) => this._slots[i].heldFor(wants[i]));
+        const unwantedClear = [0, 1].every(
+            (i) => wants[i] || !this._slots[i].hasBackupFile(),
+        );
+        if (!unwantedClear || !held.every(Boolean)) return null;
+        return this._chooseClick(
+            indexes.map((i, k) => this._slots[i].inspect(wants[i], held[k])),
+        );
+    }
+
+    _change(wants, indexes, resuppress) {
+        const settles = this._slots.map((slot, i) =>
+            this._settle(slot, wants[i], resuppress),
+        );
+        const flags = {
+            userChanged: settles.some((s) => s.userChanged),
+            error: settles.some((s) => s.error),
+        };
+        const backups = [null, null];
+        const prepared = [];
+        let click = null;
+
+        let ok = indexes.length > 0 && this._mayChange(wants, indexes, settles);
+        if (ok) {
+            const infos = indexes.map((i) =>
+                this._slots[i].inspect(wants[i], settles[i].backup),
+            );
+            click = this._chooseClick(infos);
+            if (infos.some((info) => !info.writable)) {
+                this._log.warn("pen-scroll: the button settings are locked");
+                ok = false;
+            } else if (click === null) {
+                // Back, forward, a shortcut...: not ours to change.
+                ok = false;
+            }
+        }
+        if (ok) {
+            for (const i of indexes) {
+                backups[i] = settles[i].backup;
+                if (backups[i]) continue;
+                backups[i] = this._slots[i].prepare(wants[i]);
+                if (!backups[i]) {
+                    flags.error = true;
+                    ok = false;
+                    break;
+                }
+                prepared.push(i);
+            }
+        }
+        if (ok) {
+            for (const i of indexes) {
+                if (this._slots[i].enforce(backups[i])) continue;
+                flags.error = true;
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            try {
+                this._writeClick(click);
+            } catch (error) {
+                this._log.error(`pen-scroll: cannot write the click: ${error}`);
+                flags.error = true;
+            }
+        } else {
+            this._rollBack(settles, prepared, flags);
+        }
+        return { active: this.isChanged(), ...flags };
+    }
+
+    // Whether the entries may be suppressed, after settling the backups. A
+    // path that could not be restored is not suppressed from the other slot,
+    // which would save the suppressed values as the original.
+    _mayChange(wants, indexes, settles) {
+        if (settles.some((s) => s.corrupt)) return false;
+        return indexes.every((i) => {
+            const { error, skip } = settles[i];
+            const stuck = settles.some((s) => s.stuckPath === wants[i].path);
+            return !error && !skip && !stuck;
+        });
+    }
+
+    // Puts back what is suppressed, which is what is left of a change that
+    // could not be completed.
+    _rollBack(settles, prepared, flags) {
+        for (const [i, slot] of this._slots.entries()) {
+            if (!settles[i].held && !prepared.includes(i)) continue;
+            const result = this._settle(slot, null, true);
+            flags.error ||= result.error;
+            flags.userChanged ||= result.userChanged;
+        }
+    }
+
+    // `StylusBackup.settle`, where a failure of one entry never stops the other.
+    _settle(slot, target, resuppress) {
+        try {
+            return slot.settle(target, resuppress);
+        } catch (error) {
+            this._log.error(
+                `pen-scroll: cannot restore the pen button: ${error}`,
+            );
+            return settled({ error: true, corrupt: true });
+        }
+    }
+
+    // The click to send, from what the wanted entries had before. If they
+    // differ, the one the user set explicitly wins over the one left unset, and
+    // the serial's wins over the default entry's.
+    _chooseClick(infos) {
+        if (infos.some((info) => info.click === null)) return null;
+        const [first, second] = infos;
+        if (second && second.explicit && !first.explicit) return second.click;
+        return first.click;
+    }
+
+    _publish(click) {
+        try {
+            this._writeClick(click);
+        } catch (error) {
+            this._log.error(`pen-scroll: cannot write the click: ${error}`);
+            return { active: true, userChanged: false, error: true };
+        }
+        return { active: true, userChanged: false, error: false };
+    }
+
     _writeClick(click) {
-        if (click === null) this._removeClick();
-        else if (this._readClick() !== click)
+        if (this._readClick() !== click)
             writeFile(this._clickPath, `${click}\n`, false);
     }
 
@@ -337,16 +586,6 @@ export class StylusBackup {
         } catch (error) {
             this._log.warn(
                 `pen-scroll: cannot delete ${this._clickPath}: ${error}`,
-            );
-        }
-    }
-
-    _removeBackup() {
-        try {
-            removeFile(this._backupPath);
-        } catch (error) {
-            this._log.error(
-                `pen-scroll: cannot delete ${this._backupPath}: ${error}`,
             );
         }
     }

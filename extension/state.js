@@ -7,6 +7,7 @@ const BUTTONS = ["button", "secondary-button"];
 // A serial in lower-case hexadecimal, or `default-<vendor>:<product>`. Anything
 // else could not come from pen-scroll and must not end up in a settings path.
 const STYLUS = /^(?:[0-9a-f]+|default-[0-9a-f]{4}:[0-9a-f]{4})$/;
+const DEFAULT_STYLUS = /^default-[0-9a-f]{4}:[0-9a-f]{4}$/;
 
 // The mouse button that a GNOME button action stands for, as pen-scroll's
 // virtual mouse must emit it. Any other action (back, forward, a shortcut, ...)
@@ -17,9 +18,12 @@ const CLICKS = { middle: "middle", right: "right", default: "default" };
  * Parses `$XDG_RUNTIME_DIR/pen-scroll-state`.
  *
  * @param {string} text The contents of the file.
- * @returns {{pid: number, button: string, stylus: string, enabled: boolean,
- *   restoreInterval: number, except: string[]} | null} `null` when the file is
- *   not valid. `restoreInterval` falls back to the default.
+ * @returns {{pid: number, button: string, stylus: string,
+ *   defaultStylus: string | null, enabled: boolean, restoreInterval: number,
+ *   except: string[]} | null} `null` when the file is not valid.
+ *   `restoreInterval` falls back to the default. `defaultStylus`, the tablet's
+ *   default entry, is `null` when it is missing or invalid, as with a binary
+ *   that does not publish it.
  */
 export function parseState(text) {
     const values = new Map();
@@ -39,6 +43,7 @@ export function parseState(text) {
     const pid = positiveInteger(values.get("pid"));
     const button = values.get("button");
     const stylus = values.get("stylus");
+    const defaultStylus = values.get("default-stylus") ?? "";
     const enabled = values.get("enabled");
     if (
         pid === null ||
@@ -52,6 +57,9 @@ export function parseState(text) {
         pid,
         button,
         stylus,
+        defaultStylus: DEFAULT_STYLUS.test(defaultStylus)
+            ? defaultStylus
+            : null,
         enabled: enabled === "true",
         restoreInterval:
             positiveInteger(values.get("restore-interval")) ??
