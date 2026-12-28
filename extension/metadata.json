@@ -1,6 +1,6 @@
 {
     "uuid": "pen-scroll@emersonmx",
     "name": "pen-scroll",
-    "description": "Tells pen-scroll which application has the focus.",
+    "description": "Tells pen-scroll which application has the focus, and keeps the pen button from clicking where pen-scroll scrolls.",
     "shell-version": ["51"]
 }

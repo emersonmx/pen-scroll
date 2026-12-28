@@ -15,9 +15,17 @@ it looks like a regular mouse with a wheel.
    device also advertises that button.
 2. Read its events without grabbing it.
 3. When the button is pressed with the pen in range, move the virtual mouse to
-   the pen, so the wheel events reach the window under it. Nothing scrolls yet.
-4. While the button is held, turn pen movement into wheel events.
-5. Stop when the button is released or the pen leaves range. The next press
+   the pen, so the wheel events reach the window under it. Nothing scrolls yet:
+   the gesture is undecided.
+4. It becomes a scroll when the pen moves `click-distance` from where it was
+   pressed, or the button has been held for `click-timeout`. The movement held
+   back until then is scrolled at once, so none of it is lost. From then on, pen
+   movement becomes wheel events while the button is held.
+5. If the button is released before that, it was a quick click: the virtual
+   mouse clicks at the press position, in two frames (press, release), but only
+   while the extension is suppressing the button's own click. Leaving the range
+   cancels it.
+6. Stop when the button is released or the pen leaves range. The next press
    starts from the pen's new position, without a jump.
 
 If the pen disconnects, the program looks for it again every 2 seconds. If the
@@ -25,15 +33,25 @@ virtual mouse fails, the program ends.
 
 ## Modules
 
-| File in `app/src/`       | Role                                                         |
-| ------------------------ | ------------------------------------------------------------ |
-| `main.rs`                | Main loop; finds the pen again after a disconnect            |
-| `cli.rs`                 | Command-line options                                         |
-| `config.rs`              | Configuration file and the precedence of the values          |
-| Settings per application | no                                                           | yes |
-| `device.rs`              | Finds and reads the pen, creates the virtual mouse           |
-| `focus.rs`               | Reads the focused application                                |
-| `scroll.rs`              | Pen events in, mouse events out; no I/O, so it can be tested |
+| File in `app/src/` | Role                                                         |
+| ------------------ | ------------------------------------------------------------ |
+| `main.rs`          | Main loop; finds the pen again after a disconnect            |
+| `cli.rs`           | Command-line options                                         |
+| `config.rs`        | Configuration file and the precedence of the values          |
+| `device.rs`        | Finds and reads the pen, creates the virtual mouse           |
+| `focus.rs`         | Reads the focused application; paths in `$XDG_RUNTIME_DIR`   |
+| `button_state.rs`  | Writes the state file that the extension reads               |
+| `click.rs`         | Reads which click to emit, as written by the extension       |
+| `scroll.rs`        | Pen events in, mouse events out; no I/O, so it can be tested |
+
+| File in `extension/` | Role                                                            |
+| -------------------- | --------------------------------------------------------------- |
+| `extension.js`       | Focus, file monitor, timer; the only one that needs GNOME Shell |
+| `state.js`           | Reads the state file and decides; no imports                    |
+| `backup.js`          | Changes and restores the GNOME settings; no Shell imports       |
+
+`state.js` and `backup.js` can be run by plain `gjs`, which is how
+`tests/extension/` tests them.
 
 ## From millimeters to wheel events
 
@@ -43,6 +61,14 @@ millimeter. The kernel defines a wheel notch as 120 high-resolution units:
 ```text
 units = steps × 120 / (mm-per-notch × resolution)
 ```
+
+A press scrolls nothing until the gesture is decided (see [Flow](#flow)); the
+movement since the press is then converted as below, as if it had been scrolled
+all along. The distance that decides is straight, in millimeters, using the
+resolution of each axis, and the time comes from the events' timestamps, so the
+module needs no clock. So the scroll starts a little late: after
+`click-distance` of pen travel or `click-timeout`, whichever comes first. With
+`click-timeout = 0` it starts at once, as it did before the click existed.
 
 Movement is held until it reaches 4 units (about 0.17 mm of pen travel at the
 default 5 mm per notch). Then all its whole units are emitted as
@@ -55,7 +81,9 @@ Each movement is sent as two frames, one `SYN_REPORT` each: the first has 1 unit
 in the movement's direction, the second the remaining units and the notch, if
 any. With both axes, the first frame has 1 unit of each axis that emits and the
 second the rest of both. The total is the same as in one frame. Moving the mouse
-to the pen on a press is a single frame.
+to the pen on a press is a single frame, and so is the press of a click, which
+also moves the mouse to the press position, because the real pen has moved the
+cursor since.
 
 Each frame must end with one `SYN_REPORT`. The evdev crate's
 `VirtualDevice::emit` adds it, so the code does not send its own: each frame is
@@ -88,21 +116,115 @@ in `extension/`, writes the application's ID to
 Only the current value matters, not each change, so a file is enough. A socket
 or D-Bus would need another thread and handling for either side starting first.
 The file is in memory and replaced atomically, so reading it is fast and never
-gives a partial ID. If it is missing, the general settings apply.
+gives a partial ID. If it is missing, the general settings apply. The other
+files shared with the extension work the same way, and are described under
+[Middle click](#middle-click).
 
 The ID is the name of the application's `.desktop` file, or the window's class
 when there is none.
 
 ### Middle click
 
-GNOME turns the lower button into a middle click, which may paste text or open
-links. `pen-scroll` only reads the pen, so it cannot prevent that. The ways out
-found so far, none of them in the project:
+GNOME turns the lower button into a middle click (`button-action='middle'`),
+which may paste text or open links. Releasing it over a link at the end of a
+scroll opened the link. `pen-scroll` only reads the pen, so it cannot prevent
+that. The ways out considered:
 
-- changing the button's action in the GNOME settings, which was ruled out;
-- a libinput quirk that hides the button from the desktop, which was tried and
-  removed;
-- grabbing the pen, with the cost described above.
+- Filtering the event in the extension does not work: mutter registers its own
+  handler first, and delivers the event to the application before an extension
+  could drop it.
+- A libinput quirk that hides the button from the desktop was tried and removed.
+- Grabbing the pen has the cost described above.
+- Changing the button's action in the GNOME settings works, and is what the
+  extension does. In mutter 51.2, with the action `keybinding` and an empty
+  shortcut, the button event is dropped. evdev is not affected, so the scroll
+  continues.
+
+The settings are `button-action` and `button-keybinding` (`secondary-` for the
+upper button) of `org.gnome.desktop.peripherals.tablet.stylus`, at
+`/org/gnome/desktop/peripherals/stylus/<id>/`. The `<id>` is the tool's serial
+(`MSC_SERIAL`, read as unsigned) in lower-case hexadecimal, or
+`default-<vendor>:<product>` when the serial is 0 or 1, like mutter's
+`lookup_tool_settings`. Only `pen-scroll` can see the serial, so it publishes
+it.
+
+Since GNOME decides without knowing whether the pen moved, it suppresses the
+click always, and `pen-scroll` clicks by itself when the gesture is a quick
+click, from the virtual mouse, which already has the three buttons. So a quick
+click on a link still opens it, and only the click at the end of a scroll is
+gone. The suppression is per application: it is on where the scroll is, and off
+where `enabled = false`, for example in a drawing program that uses the button.
+
+#### Files
+
+| File                                            | Who writes it | What for                                                           |
+| ----------------------------------------------- | ------------- | ------------------------------------------------------------------ |
+| `$XDG_RUNTIME_DIR/pen-scroll-focused-app`       | extension     | The focused application, read on each press                        |
+| `$XDG_RUNTIME_DIR/pen-scroll-state`             | pen-scroll    | `pid`, `button`, `stylus`, `enabled`, `restore-interval`, `except` |
+| `$XDG_RUNTIME_DIR/pen-scroll-click`             | extension     | `middle`, `right` or `default`: the click to emit; absent if off   |
+| `$XDG_STATE_HOME/pen-scroll/stylus-backup.json` | extension     | The original values, to restore them (`~/.local/state` by default) |
+
+The state file has one `key=value` per line. `enabled` is the general value, and
+there is an `except` line for each application where it is the opposite; both
+come from the same resolution as the scroll itself, so command-line options
+count. An application ID with a line break is skipped with a warning. The file
+is written when the stylus is first known, and again when it changes, and it
+outlives the program: a process is `pen-scroll` when `/proc/<pid>/comm` says so.
+When it restarts it replaces the file, which the extension notices.
+
+#### What the extension does
+
+It evaluates when the focus or the state file changes, and every
+`restore-interval` seconds while a change is in place, to notice that
+`pen-scroll` ended. It suppresses when `pen-scroll` is alive and has the scroll
+on in the focused application, and restores otherwise. Only the actions
+`middle`, `right` and `default` are touched; with any other (back, forward,
+shortcut, switch monitor) nothing changes.
+
+Suppressing: save the backup, write the empty shortcut, then the action, then
+write `pen-scroll-click`. Restoring: delete `pen-scroll-click`, write the action
+back, then the shortcut, apply, and only then delete the backup. A value that
+was never set (`null` in the backup) is reset, not copied.
+
+- The backup holds the user's values, is written atomically and durably before
+  any change, and is never overwritten while it exists. If it cannot be written,
+  nothing changes. If it cannot be read or does not make sense, nothing is
+  suppressed and an error is logged, so the only copy of the original is not
+  lost.
+- `pen-scroll-click` comes from the backup, never from the settings, which
+  already hold the changed value. `pen-scroll` clicks only while it exists,
+  because otherwise GNOME would also click, and the click would be doubled.
+- A backup for another stylus or button is restored before the new one is
+  suppressed.
+- If the settings are no longer the extension's, the user changed them, for
+  example in GNOME Settings. The new value is respected: the backup is dropped
+  and nothing is restored. The next suppression backs up the new value. The
+  periodic check does not suppress again by itself, which avoids a fight while
+  GNOME Settings is open.
+
+| Failure                                 | Who restores                                                    |
+| --------------------------------------- | --------------------------------------------------------------- |
+| `pen-scroll` exits, fails or is killed  | The extension, in `restore-interval` seconds                    |
+| The extension is disabled, session lock | `disable()`                                                     |
+| GNOME Shell crashes, or the power fails | `enable()`, at the next login                                   |
+| The extension was removed after a crash | By hand: see [Usage](usage.md#restoring-the-pen-button-by-hand) |
+
+`enable()` finds a backup left behind and adopts it if the suppression is still
+wanted, or restores it.
+
+#### Limits
+
+- The focused application counts, not the one under the pen, as with the other
+  per-application settings.
+- If the focus changes while the button is held, the application may receive
+  only half of a click.
+- Without the extension, the middle click stays, including at the end of a
+  scroll.
+- The quick click comes out on release, from the virtual mouse. Its accuracy
+  depends on how the pen maps to the screen (`--aspect`), which is not confirmed
+  (see above): on small links, check.
+- Confirmed by hand with the pen on GNOME Shell 51.2. The automated tests use
+  simulated events and the memory backend of GSettings.
 
 ### Two cursors
 

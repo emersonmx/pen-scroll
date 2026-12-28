@@ -4,13 +4,16 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, de::Error};
 
 use crate::cli::{
-    Args, Button, DEFAULT_ASPECT, DEFAULT_MM_PER_NOTCH, ScrollAxis, ScrollMode, positive,
+    Args, Button, DEFAULT_ASPECT, DEFAULT_CLICK_DISTANCE, DEFAULT_CLICK_TIMEOUT,
+    DEFAULT_MM_PER_NOTCH, DEFAULT_RESTORE_INTERVAL, ScrollAxis, ScrollMode, non_negative, positive,
 };
 use crate::scroll::Settings;
 
@@ -26,6 +29,10 @@ pub struct Config {
     mm_per_notch: Option<f64>,
     scroll_mode: Option<ScrollMode>,
     scroll_axis: Option<ScrollAxis>,
+    click_timeout: Option<u32>,
+    #[serde(default, deserialize_with = "non_negative_number")]
+    click_distance: Option<f64>,
+    restore_interval: Option<NonZeroU32>,
     #[serde(default)]
     apps: HashMap<String, AppConfig>,
 }
@@ -39,6 +46,9 @@ struct AppConfig {
     mm_per_notch: Option<f64>,
     scroll_mode: Option<ScrollMode>,
     scroll_axis: Option<ScrollAxis>,
+    click_timeout: Option<u32>,
+    #[serde(default, deserialize_with = "non_negative_number")]
+    click_distance: Option<f64>,
 }
 
 /// Everything the program needs from the options and the file.
@@ -46,11 +56,21 @@ struct AppConfig {
 pub struct Resolved {
     pub settings: Settings,
     pub aspect: f64,
+    /// Seconds between the extension's checks that the program is alive.
+    pub restore_interval: u32,
 }
 
 fn positive_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
     Option::<f64>::deserialize(deserializer)?
         .map(|value| positive(value).map_err(D::Error::custom))
+        .transpose()
+}
+
+fn non_negative_number<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    Option::<f64>::deserialize(deserializer)?
+        .map(|value| non_negative(value).map_err(D::Error::custom))
         .transpose()
 }
 
@@ -109,6 +129,20 @@ impl Config {
             .or(section.and_then(|section| section.scroll_axis))
             .or(self.scroll_axis)
             .unwrap_or(ScrollAxis::Both);
+        let click_timeout = args
+            .click_timeout
+            .or(section.and_then(|section| section.click_timeout))
+            .or(self.click_timeout)
+            .unwrap_or(DEFAULT_CLICK_TIMEOUT);
+        let click_distance = args
+            .click_distance
+            .or(section.and_then(|section| section.click_distance))
+            .or(self.click_distance)
+            .unwrap_or(DEFAULT_CLICK_DISTANCE);
+        let restore_interval = args
+            .restore_interval
+            .or(self.restore_interval.map(NonZeroU32::get))
+            .unwrap_or(DEFAULT_RESTORE_INTERVAL);
         let enabled = section
             .and_then(|section| section.enabled)
             .or(self.enabled)
@@ -123,9 +157,27 @@ impl Config {
                 vertical: scroll_axis.vertical(),
                 horizontal: scroll_axis.horizontal(),
                 enabled,
+                click_timeout: Duration::from_millis(click_timeout.into()),
+                click_distance,
             },
             aspect: args.aspect.or(self.aspect).unwrap_or(DEFAULT_ASPECT),
+            restore_interval,
         }
+    }
+
+    /// Whether the scroll is enabled in general, and the applications where
+    /// that is the opposite, sorted. They come from `resolve`, so the command
+    /// line counts too.
+    pub fn enabled_overview(&self, args: &Args) -> (bool, Vec<String>) {
+        let general = self.resolve(args, None).settings.enabled;
+        let mut except: Vec<String> = self
+            .apps
+            .keys()
+            .filter(|app| self.resolve(args, Some(app.as_str())).settings.enabled != general)
+            .cloned()
+            .collect();
+        except.sort();
+        (general, except)
     }
 }
 
@@ -259,6 +311,92 @@ mod tests {
         assert!(!enabled(top_false, None));
         assert!(enabled(top_false, Some("a")));
         assert!(!enabled(top_false, Some("other")));
+    }
+
+    #[test]
+    fn the_click_settings_default_to_300_ms_1_mm_and_2_seconds() {
+        let resolved = Config::default().resolve(&args(&[]), None);
+        assert_eq!(resolved.settings.click_timeout, Duration::from_millis(300));
+        assert_eq!(resolved.settings.click_distance, 1.0);
+        assert_eq!(resolved.restore_interval, 2);
+    }
+
+    const CLICK: &str = r#"
+        click-timeout = 200
+        click-distance = 0.5
+        restore-interval = 4
+
+        [apps.a]
+        click-timeout = 0
+        click-distance = 0
+
+        [apps.b]
+        click-timeout = 500
+    "#;
+
+    #[test]
+    fn the_click_settings_follow_the_precedence() {
+        let config = parse(CLICK).unwrap();
+        let timeout =
+            |options: &[&str], app| config.resolve(&args(options), app).settings.click_timeout;
+        let distance =
+            |options: &[&str], app| config.resolve(&args(options), app).settings.click_distance;
+        let ms = Duration::from_millis;
+        assert_eq!(timeout(&[], None), ms(200));
+        assert_eq!(timeout(&[], Some("a")), ms(0));
+        assert_eq!(timeout(&[], Some("b")), ms(500));
+        assert_eq!(timeout(&[], Some("other")), ms(200));
+        assert_eq!(timeout(&["--click-timeout", "10"], Some("a")), ms(10));
+        assert_eq!(distance(&[], None), 0.5);
+        assert_eq!(distance(&[], Some("a")), 0.0);
+        // Not set in the section, so the top of the file applies.
+        assert_eq!(distance(&[], Some("b")), 0.5);
+        assert_eq!(distance(&["--click-distance", "3"], Some("a")), 3.0);
+    }
+
+    #[test]
+    fn restore_interval_is_global_and_follows_the_command_line() {
+        let config = parse(CLICK).unwrap();
+        assert_eq!(config.resolve(&args(&[]), Some("a")).restore_interval, 4);
+        let resolved = config.resolve(&args(&["--restore-interval", "9"]), None);
+        assert_eq!(resolved.restore_interval, 9);
+        assert!(parse("[apps.x]\nrestore-interval = 3").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_click_values() {
+        for bad in ["-1", "1.5", "\"5\""] {
+            assert!(parse(&format!("click-timeout = {bad}")).is_err(), "{bad}");
+            assert!(
+                parse(&format!("[apps.x]\nclick-timeout = {bad}")).is_err(),
+                "section {bad}"
+            );
+        }
+        for bad in ["-1", "-0.5", "nan", "inf", "-inf", "\"1\""] {
+            assert!(parse(&format!("click-distance = {bad}")).is_err(), "{bad}");
+            assert!(
+                parse(&format!("[apps.x]\nclick-distance = {bad}")).is_err(),
+                "section {bad}"
+            );
+        }
+        for bad in ["0", "-1", "1.5", "\"2\""] {
+            assert!(
+                parse(&format!("restore-interval = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse("click-timeout = 0\nclick-distance = 0").is_ok());
+    }
+
+    #[test]
+    fn the_overview_lists_the_apps_that_differ_from_the_general_value() {
+        let overview =
+            |text: &str, options: &[&str]| parse(text).unwrap().enabled_overview(&args(options));
+        assert_eq!(overview("", &[]), (true, vec![]));
+        let off = "enabled = false\n[apps.b]\nenabled = true\n[apps.a]\nenabled = true\n[apps.c]\nenabled = false\n[apps.d]";
+        assert_eq!(overview(off, &[]), (false, vec!["a".into(), "b".into()]));
+        let on = "[apps.krita]\nenabled = false\n[apps.x]\nenabled = true\n[apps.y]\nscroll-axis = \"both\"";
+        assert_eq!(overview(on, &[]), (true, vec!["krita".into()]));
     }
 
     #[test]

@@ -22,7 +22,7 @@ audit and vet) and prettier, which formats the files that are not Rust.
 | `just watch`  | Re-checks the code on every change                                 |
 | `just format` | Applies clippy fixes and formats the files                         |
 | `just lint`   | Checks the formatting and runs clippy, changing nothing            |
-| `just test`   | Runs the tests                                                     |
+| `just test`   | Runs the Rust tests and the extension's gjs tests                  |
 | `just check`  | Runs every check: lint, tests, dependencies and secrets            |
 | `just clean`  | Removes build outputs and `node_modules/` (run `just setup` again) |
 
@@ -49,10 +49,33 @@ An exemption only records that nobody reviewed the crate.
 
 ## Tests
 
-The logic in `scroll.rs` and `config.rs` is tested with simulated events and
-values, without a tablet. That does not show that GNOME scrolls. After changing
-how it scrolls, try it with the pen:
+The logic in `scroll.rs`, `config.rs` and `button_state.rs` is tested with
+simulated events and values, without a tablet. `just test` also runs the tests
+of the extension in `tests/extension/`, with plain `gjs`, through
+`scripts/test-extension.sh`:
+
+- `state.test.js` tests `extension/state.js`, which parses the state file and
+  decides;
+- `backup.test.js` tests `extension/backup.js`, which changes and restores the
+  GNOME settings. It runs with `GSETTINGS_BACKEND=memory` and every directory
+  (`HOME`, `XDG_RUNTIME_DIR`, `XDG_STATE_HOME`, the temporary one) under a
+  temporary one, and refuses to start with another backend, so the real settings
+  are never touched.
+
+`gjs` has to be installed (it comes with GNOME). `extension.js` imports GNOME
+Shell modules, so it cannot be tested this way, and it keeps only the glue.
+
+None of that shows that GNOME scrolls or that the click is suppressed. After
+changing how it scrolls or clicks, try it with the pen, reinstalling the
+extension and logging in again:
 
 - scrolling in both directions and on both axes, in the window under the pen;
+- releasing the button over a link at the end of a scroll: it must not open;
+- a quick click on a link: it must open once, and the right one;
+- the button in an application with `enabled = false`: the middle click works;
+- `kill -9` on `pen-scroll`: `button-action` goes back within `restore-interval`
+  seconds;
+- logging out with the suppression on and in again without `pen-scroll`: the
+  value is back;
 - drawing, including pressure, with the program running;
 - unplugging and replugging the tablet.

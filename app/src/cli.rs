@@ -6,6 +6,12 @@ use serde::Deserialize;
 
 pub const DEFAULT_MM_PER_NOTCH: f64 = 5.0;
 pub const DEFAULT_ASPECT: f64 = 16.0 / 9.0;
+/// Milliseconds.
+pub const DEFAULT_CLICK_TIMEOUT: u32 = 300;
+/// Millimeters.
+pub const DEFAULT_CLICK_DISTANCE: f64 = 1.0;
+/// Seconds.
+pub const DEFAULT_RESTORE_INTERVAL: u32 = 2;
 
 /// Which pen button scrolls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
@@ -85,6 +91,29 @@ pub struct Args {
         value_name = "RATIO"
     )]
     pub aspect: Option<f64>,
+
+    #[arg(
+        long,
+        help = "Longest press, in milliseconds, that still clicks; 0 never clicks [default: 300]",
+        value_name = "MS"
+    )]
+    pub click_timeout: Option<u32>,
+
+    #[arg(
+        long,
+        value_parser = non_negative_float,
+        help = "Farthest the pen may move, in millimeters, in a click; 0 means any movement scrolls [default: 1]",
+        value_name = "MM"
+    )]
+    pub click_distance: Option<f64>,
+
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..),
+        help = "Seconds between the extension's checks that pen-scroll is alive [default: 2]",
+        value_name = "SECONDS"
+    )]
+    pub restore_interval: Option<u32>,
 }
 
 /// Checks a number that must be finite and greater than zero. Shared by the
@@ -95,6 +124,19 @@ pub fn positive(value: f64) -> Result<f64, String> {
     } else {
         Err("must be a finite number greater than zero".to_owned())
     }
+}
+
+/// Checks a number that must be finite and not negative.
+pub fn non_negative(value: f64) -> Result<f64, String> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(value)
+    } else {
+        Err("must be a finite number, zero or greater".to_owned())
+    }
+}
+
+fn non_negative_float(text: &str) -> Result<f64, String> {
+    non_negative(text.parse().map_err(|error| format!("{error}"))?)
 }
 
 fn positive_float(text: &str) -> Result<f64, String> {
@@ -117,6 +159,9 @@ mod tests {
         assert_eq!(args.scroll_mode, None);
         assert_eq!(args.scroll_axis, None);
         assert_eq!(args.aspect, None);
+        assert_eq!(args.click_timeout, None);
+        assert_eq!(args.click_distance, None);
+        assert_eq!(args.restore_interval, None);
     }
 
     #[test]
@@ -132,6 +177,12 @@ mod tests {
             "vertical",
             "--aspect",
             "1.6",
+            "--click-timeout",
+            "250",
+            "--click-distance",
+            "0.5",
+            "--restore-interval",
+            "5",
         ])
         .unwrap();
         assert_eq!(args.button, Some(Button::Upper));
@@ -139,6 +190,42 @@ mod tests {
         assert_eq!(args.scroll_mode, Some(ScrollMode::FollowPen));
         assert_eq!(args.scroll_axis, Some(ScrollAxis::Vertical));
         assert_eq!(args.aspect, Some(1.6));
+        assert_eq!(args.click_timeout, Some(250));
+        assert_eq!(args.click_distance, Some(0.5));
+        assert_eq!(args.restore_interval, Some(5));
+    }
+
+    #[test]
+    fn zero_disables_the_click_limits() {
+        let args = parse(&["--click-timeout", "0", "--click-distance", "0"]).unwrap();
+        assert_eq!(args.click_timeout, Some(0));
+        assert_eq!(args.click_distance, Some(0.0));
+    }
+
+    #[test]
+    fn rejects_invalid_click_options() {
+        for bad in ["-1", "1.5", "abc", ""] {
+            assert!(
+                parse(&["--click-timeout", bad]).is_err(),
+                "click-timeout {bad}"
+            );
+        }
+        for bad in ["-1", "-0.5", "nan", "inf", "-inf", "abc"] {
+            assert!(
+                parse(&["--click-distance", bad]).is_err(),
+                "click-distance {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_interval_must_be_a_positive_integer() {
+        for bad in ["0", "-1", "1.5", "abc"] {
+            assert!(
+                parse(&["--restore-interval", bad]).is_err(),
+                "restore-interval {bad}"
+            );
+        }
     }
 
     #[test]

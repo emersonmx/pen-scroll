@@ -30,9 +30,9 @@ check:
 lint:
     ./scripts/lint.sh
 
-# Run the test suite (passes if there are no tests)
+# Run the Rust tests and the extension's gjs tests
 test:
-    cargo nextest run --workspace --no-tests pass
+    ./scripts/test.sh
 
 # Check Cargo.lock against RustSec (needs the network)
 audit:

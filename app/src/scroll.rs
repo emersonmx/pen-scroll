@@ -1,5 +1,7 @@
 //! Pen-to-wheel conversion. Pure logic: no devices, no I/O.
 
+use std::time::{Duration, UNIX_EPOCH};
+
 use evdev::{
     AbsInfo, AbsoluteAxisCode, EventType, InputEvent, KeyCode, RelativeAxisCode,
     SynchronizationCode,
@@ -138,6 +140,12 @@ pub struct Settings {
     pub horizontal: bool,
     /// When false, presses of the button are ignored.
     pub enabled: bool,
+    /// How long after a press a release still counts as a click. Zero means no
+    /// click: the press scrolls at once.
+    pub click_timeout: Duration,
+    /// How far, in millimeters, the pen may move from the press for a release
+    /// to still count as a click.
+    pub click_distance: f64,
 }
 
 /// Pen state when the scroller starts.
@@ -146,6 +154,29 @@ pub struct PenState {
     pub x: i32,
     pub y: i32,
     pub in_range: bool,
+}
+
+/// Where and when the button went down, for a gesture that is not yet a scroll.
+#[derive(Debug, Clone, Copy)]
+struct Press {
+    time: Duration,
+    x: i32,
+    y: i32,
+    /// The mouse button to click on release, if the gesture can still be a
+    /// click.
+    click: Option<KeyCode>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Gesture {
+    /// The button is up, or the gesture is not allowed to start.
+    Idle,
+    /// The button is down and the pen has neither moved far nor waited long
+    /// enough to be a scroll. Nothing is emitted until it is decided.
+    Undecided(Press),
+    Scrolling {
+        last: (i32, i32),
+    },
 }
 
 /// Tracks the pen and emits virtual mouse frames, one per `SYN_REPORT`.
@@ -158,11 +189,18 @@ pub struct PenScroller {
     use_vertical: bool,
     use_horizontal: bool,
     enabled: bool,
+    click_timeout: Duration,
+    click_distance: f64,
+    /// The mouse button a quick click emits, or `None` while the desktop still
+    /// handles the pen button, which would make the click happen twice.
+    click: Option<KeyCode>,
     x: i32,
     y: i32,
     held: bool,
+    /// The button went down since the last `SYN_REPORT`.
+    pressed: bool,
     in_range: bool,
-    last: Option<(i32, i32)>,
+    gesture: Gesture,
 }
 
 impl PenScroller {
@@ -175,12 +213,16 @@ impl PenScroller {
             use_vertical: settings.vertical,
             use_horizontal: settings.horizontal,
             enabled: settings.enabled,
+            click_timeout: settings.click_timeout,
+            click_distance: settings.click_distance,
+            click: None,
             geometry,
             x: state.x,
             y: state.y,
             held: false,
+            pressed: false,
             in_range: state.in_range,
-            last: None,
+            gesture: Gesture::Idle,
         }
     }
 
@@ -191,12 +233,31 @@ impl PenScroller {
         self.use_vertical = settings.vertical;
         self.use_horizontal = settings.horizontal;
         self.enabled = settings.enabled;
+        self.click_timeout = settings.click_timeout;
+        self.click_distance = settings.click_distance;
+    }
+
+    /// Sets the mouse button that a quick click emits, or `None` for no click.
+    /// It applies to the next press.
+    pub fn set_click(&mut self, click: Option<KeyCode>) {
+        self.click = click;
     }
 
     /// Feeds one pen event and returns the frames to send to the virtual
     /// mouse, in order. The result is empty except on a `SYN_REPORT` that has
-    /// something to emit.
+    /// something to emit. The time of the event decides between click and
+    /// scroll.
     pub fn handle(&mut self, event: InputEvent) -> Vec<Frame> {
+        // A time before the epoch cannot happen on a running system.
+        let time = event
+            .timestamp()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        self.handle_at(event, time)
+    }
+
+    /// Like `handle`, with the time given instead of read from the event.
+    fn handle_at(&mut self, event: InputEvent, time: Duration) -> Vec<Frame> {
         let (code, value) = (event.code(), event.value());
         match event.event_type() {
             EventType::ABSOLUTE => {
@@ -208,40 +269,110 @@ impl PenScroller {
             }
             EventType::KEY => {
                 if code == self.button.0 {
+                    self.pressed |= value == 1 && !self.held;
                     self.held = value != 0;
                 } else if code == KeyCode::BTN_TOOL_PEN.0 {
                     self.in_range = value != 0;
                 }
             }
             EventType::SYNCHRONIZATION if code == SynchronizationCode::SYN_REPORT.0 => {
-                return self.frame();
+                return self.frame(time);
             }
             _ => {}
         }
         Vec::new()
     }
 
-    fn frame(&mut self) -> Vec<Frame> {
-        if !(self.enabled && self.held && self.in_range) {
-            self.last = None;
-            return Vec::new();
-        }
-        let events = match self.last {
-            None => {
-                self.vertical.reset();
-                self.horizontal.reset();
-                vec![self.mouse_to_pen()]
+    fn frame(&mut self, time: Duration) -> Vec<Frame> {
+        let pressed = std::mem::take(&mut self.pressed);
+        let active = self.enabled && self.in_range;
+        match self.gesture {
+            Gesture::Idle if active && self.held => self.start(time, pressed),
+            Gesture::Idle => Vec::new(),
+            Gesture::Undecided(_) if !active => {
+                self.gesture = Gesture::Idle;
+                Vec::new()
             }
-            Some((last_x, last_y)) => self.scroll(self.x - last_x, self.y - last_y),
-        };
-        self.last = Some((self.x, self.y));
-        events
+            Gesture::Undecided(press) if !self.held => {
+                self.gesture = Gesture::Idle;
+                self.click_frames(&press, time)
+            }
+            Gesture::Undecided(press) => {
+                if !self.exceeded(&press, time) {
+                    return Vec::new();
+                }
+                // Everything held back since the press is emitted now.
+                self.gesture = Gesture::Scrolling {
+                    last: (press.x, press.y),
+                };
+                self.advance()
+            }
+            Gesture::Scrolling { .. } if !(active && self.held) => {
+                self.gesture = Gesture::Idle;
+                Vec::new()
+            }
+            Gesture::Scrolling { .. } => self.advance(),
+        }
     }
 
-    fn mouse_to_pen(&self) -> Frame {
+    /// Begins a gesture: moves the mouse to the pen and, unless the click
+    /// timeout is zero, waits to see whether it is a click or a scroll.
+    fn start(&mut self, time: Duration, pressed: bool) -> Vec<Frame> {
+        self.vertical.reset();
+        self.horizontal.reset();
+        self.gesture = if self.click_timeout.is_zero() {
+            Gesture::Scrolling {
+                last: (self.x, self.y),
+            }
+        } else {
+            Gesture::Undecided(Press {
+                time,
+                x: self.x,
+                y: self.y,
+                // Only a real press can click, not a pen coming back into
+                // range with the button already down.
+                click: self.click.filter(|_| pressed),
+            })
+        };
+        vec![self.mouse_to(self.x, self.y)]
+    }
+
+    /// Scrolls the movement since the last position and moves it to the pen.
+    fn advance(&mut self) -> Vec<Frame> {
+        let Gesture::Scrolling { last } = &mut self.gesture else {
+            return Vec::new();
+        };
+        let (dx, dy) = (self.x - last.0, self.y - last.1);
+        *last = (self.x, self.y);
+        self.scroll(dx, dy)
+    }
+
+    /// Whether the pen moved or waited too much for a click. A timestamp that
+    /// went backwards counts as no wait.
+    fn exceeded(&self, press: &Press, time: Duration) -> bool {
+        let dx = f64::from(self.x - press.x) / self.geometry.x_resolution;
+        let dy = f64::from(self.y - press.y) / self.geometry.y_resolution;
+        time.saturating_sub(press.time) > self.click_timeout || dx.hypot(dy) > self.click_distance
+    }
+
+    /// The click of a release, in two frames at the press position, or nothing
+    /// when it was a scroll, the click is off or the pen moved on.
+    fn click_frames(&self, press: &Press, time: Duration) -> Vec<Frame> {
+        let Some(button) = press.click else {
+            return Vec::new();
+        };
+        if self.exceeded(press, time) {
+            return Vec::new();
+        }
+        let mut down = self.mouse_to(press.x, press.y);
+        down.push(InputEvent::new(EventType::KEY.0, button.0, 1));
+        vec![down, vec![InputEvent::new(EventType::KEY.0, button.0, 0)]]
+    }
+
+    fn mouse_to(&self, x: i32, y: i32) -> Frame {
         [
-            (AbsoluteAxisCode::ABS_X, self.x, self.geometry.width),
-            (AbsoluteAxisCode::ABS_Y, self.y, self.geometry.height),
+            (AbsoluteAxisCode::ABS_X, x, self.geometry.width),
+            (AbsoluteAxisCode::ABS_Y, y, self.geometry.height),
         ]
         .into_iter()
         .map(|(code, value, size)| {
@@ -351,6 +482,9 @@ mod tests {
             vertical: true,
             horizontal: false,
             enabled: true,
+            // The older tests scroll at once; the click has its own.
+            click_timeout: Duration::ZERO,
+            click_distance: 1.0,
         }
     }
 
@@ -942,5 +1076,365 @@ mod tests {
             shape(&frame(&mut s, &[abs(ABS_Y, 380)])),
             [vec![(WHEEL_HI, 1)], vec![(WHEEL_HI, 47)]]
         );
+    }
+
+    // Quick click or scroll. The pen is at (800, 450) and 10 steps are 1 mm.
+
+    const MIDDLE: u16 = KeyCode::BTN_MIDDLE.0;
+    const LEFT: u16 = KeyCode::BTN_LEFT.0;
+    const RIGHT: u16 = KeyCode::BTN_RIGHT.0;
+    const PRESS_X: i32 = 32768;
+    const PRESS_Y: i32 = 32768;
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    /// A scroller that waits 300 ms or 1 mm before it scrolls, and clicks with
+    /// `click` when it is released first.
+    fn clicker(click: Option<KeyCode>) -> PenScroller {
+        let mut s = scroller(Settings {
+            click_timeout: ms(300),
+            ..settings()
+        });
+        s.set_click(click);
+        s
+    }
+
+    /// Like `frame`, with the time of its `SYN_REPORT` in milliseconds.
+    fn at(scroller: &mut PenScroller, millis: u64, events: &[InputEvent]) -> Vec<Frame> {
+        for event in events {
+            assert!(scroller.handle(*event).is_empty());
+        }
+        scroller.handle_at(syn(), ms(millis))
+    }
+
+    fn press_at(scroller: &mut PenScroller, millis: u64) {
+        let out = at(scroller, millis, &[key(KeyCode::BTN_STYLUS, 1)]);
+        assert_eq!(shape(&out), [[(ABS_X, PRESS_X), (ABS_Y, PRESS_Y)]]);
+    }
+
+    fn release() -> InputEvent {
+        key(KeyCode::BTN_STYLUS, 0)
+    }
+
+    fn click_frames(button: u16) -> Vec<Vec<(u16, i32)>> {
+        vec![
+            vec![(ABS_X, PRESS_X), (ABS_Y, PRESS_Y), (button, 1)],
+            vec![(button, 0)],
+        ]
+    }
+
+    #[test]
+    fn a_press_waits_and_scrolls_nothing() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert!(at(&mut s, 50, &[abs(ABS_Y, 445)]).is_empty());
+        assert!(at(&mut s, 100, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_quick_release_clicks_in_two_frames_at_the_press_position() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 1000);
+        let out = at(&mut s, 1100, &[release()]);
+        assert_eq!(shape(&out), click_frames(MIDDLE));
+        // The gesture is over.
+        assert!(at(&mut s, 1200, &[abs(ABS_Y, 300)]).is_empty());
+    }
+
+    #[test]
+    fn the_click_is_where_the_button_was_pressed_not_where_it_was_released() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert!(at(&mut s, 50, &[abs(ABS_X, 804), abs(ABS_Y, 446)]).is_empty());
+        let out = at(&mut s, 100, &[abs(ABS_X, 805), release()]);
+        assert_eq!(shape(&out), click_frames(MIDDLE));
+    }
+
+    #[test]
+    fn the_click_uses_the_button_of_the_action() {
+        for (button, code) in [
+            (KeyCode::BTN_LEFT, LEFT),
+            (KeyCode::BTN_RIGHT, RIGHT),
+            (KeyCode::BTN_MIDDLE, MIDDLE),
+        ] {
+            let mut s = clicker(Some(button));
+            press_at(&mut s, 0);
+            assert_eq!(shape(&at(&mut s, 10, &[release()])), click_frames(code));
+        }
+    }
+
+    #[test]
+    fn hand_tremor_below_the_distance_still_clicks() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        // Always under 1 mm from the press, in a straight line.
+        for (t, x, y) in [(20, 803, 458), (40, 792, 446), (60, 808, 454)] {
+            assert!(at(&mut s, t, &[abs(ABS_X, x), abs(ABS_Y, y)]).is_empty());
+        }
+        let out = at(&mut s, 80, &[release()]);
+        assert_eq!(shape(&out), click_frames(MIDDLE));
+    }
+
+    #[test]
+    fn the_distance_is_straight_and_uses_each_axis_resolution() {
+        // 6 steps on each axis is 0.85 mm; 8 on each is 1.13 mm.
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert!(at(&mut s, 10, &[abs(ABS_X, 806), abs(ABS_Y, 456)]).is_empty());
+        assert_eq!(shape(&at(&mut s, 20, &[release()])), click_frames(MIDDLE));
+
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        // Moving down scrolls down. The horizontal axis is off.
+        assert_eq!(
+            shape(&at(&mut s, 10, &[abs(ABS_X, 808), abs(ABS_Y, 458)])),
+            [vec![(WHEEL_HI, -1)], vec![(WHEEL_HI, -18)]]
+        );
+    }
+
+    #[test]
+    fn dragging_past_the_distance_scrolls_everything_held_back() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        // 0.5 mm: held. Then 1.5 mm from the press: all 15 steps, 36 units.
+        assert!(at(&mut s, 20, &[abs(ABS_Y, 445)]).is_empty());
+        let out = at(&mut s, 40, &[abs(ABS_Y, 435)]);
+        assert_eq!(shape(&out), [vec![(WHEEL_HI, 1)], vec![(WHEEL_HI, 35)]]);
+        // It keeps scrolling from there, and releasing does not click.
+        let out = at(&mut s, 60, &[abs(ABS_Y, 425)]);
+        assert_eq!(shape(&out), [vec![(WHEEL_HI, 1)], vec![(WHEEL_HI, 23)]]);
+        assert!(at(&mut s, 80, &[release()]).is_empty());
+    }
+
+    #[test]
+    fn the_total_scrolled_is_the_same_as_without_the_wait() {
+        let path = [(20, 446), (40, 443), (60, 439), (80, 420), (100, 400)];
+        let total = |mut s: PenScroller| {
+            press_at(&mut s, 0);
+            let mut sum = 0;
+            for (t, y) in path {
+                sum += flat(&at(&mut s, t, &[abs(ABS_Y, y)]))
+                    .iter()
+                    .filter(|e| e.0 == WHEEL_HI)
+                    .map(|e| e.1)
+                    .sum::<i32>();
+            }
+            sum
+        };
+        let waiting = total(clicker(Some(KeyCode::BTN_MIDDLE)));
+        let immediate = total(scroller(settings()));
+        assert_eq!(waiting, immediate);
+        assert_eq!(waiting, 120);
+    }
+
+    #[test]
+    fn holding_past_the_timeout_scrolls_and_does_not_click() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        // The pen is still, so nothing comes out, but it is a scroll now.
+        assert!(at(&mut s, 301, &[]).is_empty());
+        assert_eq!(
+            shape(&at(&mut s, 320, &[abs(ABS_Y, 448)])),
+            [vec![(WHEEL_HI, 1)], vec![(WHEEL_HI, 3)]]
+        );
+        assert!(at(&mut s, 340, &[release()]).is_empty());
+    }
+
+    #[test]
+    fn small_movement_held_before_the_timeout_comes_out_with_it() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert!(at(&mut s, 100, &[abs(ABS_Y, 448)]).is_empty());
+        // The timeout passes with 0.2 mm of movement: 4.8 units.
+        assert_eq!(
+            shape(&at(&mut s, 350, &[])),
+            [vec![(WHEEL_HI, 1)], vec![(WHEEL_HI, 3)]]
+        );
+    }
+
+    #[test]
+    fn the_timeout_counts_when_nothing_came_between_press_and_release() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert!(at(&mut s, 301, &[release()]).is_empty());
+    }
+
+    #[test]
+    fn the_timeout_itself_still_clicks() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 50);
+        assert_eq!(shape(&at(&mut s, 350, &[release()])), click_frames(MIDDLE));
+    }
+
+    #[test]
+    fn a_time_going_backwards_does_not_panic_and_counts_as_no_wait() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 1000);
+        assert!(at(&mut s, 900, &[abs(ABS_Y, 449)]).is_empty());
+        assert_eq!(shape(&at(&mut s, 500, &[release()])), click_frames(MIDDLE));
+        // Also from the very start of the clock, and with a long wait.
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert_eq!(shape(&at(&mut s, 0, &[release()])), click_frames(MIDDLE));
+    }
+
+    #[test]
+    fn a_release_that_also_moves_far_is_not_a_click() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert!(at(&mut s, 50, &[abs(ABS_Y, 430), release()]).is_empty());
+        // Nor is it a scroll: the next press starts clean.
+        assert!(at(&mut s, 60, &[abs(ABS_Y, 400)]).is_empty());
+    }
+
+    #[test]
+    fn a_release_that_moves_a_little_still_clicks() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        let out = at(&mut s, 50, &[abs(ABS_Y, 455), release()]);
+        assert_eq!(shape(&out), click_frames(MIDDLE));
+    }
+
+    #[test]
+    fn leaving_range_cancels_the_click() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert!(at(&mut s, 50, &[key(KeyCode::BTN_TOOL_PEN, 0)]).is_empty());
+        assert!(at(&mut s, 60, &[release()]).is_empty());
+
+        // Leaving and releasing in the same frame.
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert!(at(&mut s, 50, &[key(KeyCode::BTN_TOOL_PEN, 0), release()]).is_empty());
+    }
+
+    #[test]
+    fn coming_back_with_the_button_down_is_not_a_click() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        at(&mut s, 10, &[key(KeyCode::BTN_TOOL_PEN, 0)]);
+        // The pen is back: the mouse goes there, and the release does not click.
+        let out = at(&mut s, 20, &[key(KeyCode::BTN_TOOL_PEN, 1)]);
+        assert_eq!(shape(&out), [[(ABS_X, PRESS_X), (ABS_Y, PRESS_Y)]]);
+        assert!(at(&mut s, 30, &[release()]).is_empty());
+    }
+
+    #[test]
+    fn a_press_out_of_range_never_clicks() {
+        let mut s = PenScroller::new(
+            tablet(),
+            Settings {
+                click_timeout: ms(300),
+                ..settings()
+            },
+            PenState {
+                x: 800,
+                y: 450,
+                in_range: false,
+            },
+        );
+        s.set_click(Some(KeyCode::BTN_MIDDLE));
+        assert!(at(&mut s, 0, &[key(KeyCode::BTN_STYLUS, 1)]).is_empty());
+        at(&mut s, 10, &[key(KeyCode::BTN_TOOL_PEN, 1)]);
+        assert!(at(&mut s, 20, &[release()]).is_empty());
+    }
+
+    #[test]
+    fn without_suppression_there_is_no_click_but_the_thresholds_apply() {
+        let mut s = clicker(None);
+        press_at(&mut s, 0);
+        assert!(at(&mut s, 50, &[release()]).is_empty());
+
+        let mut s = clicker(None);
+        press_at(&mut s, 0);
+        // 0.5 mm is held back even though nothing will click.
+        assert!(at(&mut s, 20, &[abs(ABS_Y, 445)]).is_empty());
+        assert_eq!(
+            shape(&at(&mut s, 40, &[abs(ABS_Y, 435)])),
+            [vec![(WHEEL_HI, 1)], vec![(WHEEL_HI, 35)]]
+        );
+    }
+
+    #[test]
+    fn suppression_is_taken_at_the_press() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        s.set_click(None);
+        assert_eq!(shape(&at(&mut s, 10, &[release()])), click_frames(MIDDLE));
+        // The next press sees the new value.
+        press_at(&mut s, 100);
+        assert!(at(&mut s, 110, &[release()]).is_empty());
+    }
+
+    #[test]
+    fn a_zero_timeout_scrolls_at_once_and_never_clicks() {
+        let mut s = scroller(Settings {
+            click_timeout: Duration::ZERO,
+            ..settings()
+        });
+        s.set_click(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert_eq!(
+            shape(&at(&mut s, 1, &[abs(ABS_Y, 400)])),
+            [vec![(WHEEL_HI, 1)], vec![(WHEEL_HI, 119), (WHEEL, 1)]]
+        );
+        assert!(at(&mut s, 2, &[release(), abs(ABS_Y, 450)]).is_empty());
+        press_at(&mut s, 3);
+        assert!(at(&mut s, 4, &[release()]).is_empty());
+    }
+
+    #[test]
+    fn a_zero_distance_makes_any_movement_a_scroll() {
+        let mut s = scroller(Settings {
+            click_timeout: ms(300),
+            click_distance: 0.0,
+            ..settings()
+        });
+        s.set_click(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        // One step: it is a scroll now, but 2.4 units are held by the minimum.
+        assert!(at(&mut s, 10, &[abs(ABS_Y, 449)]).is_empty());
+        assert_eq!(
+            shape(&at(&mut s, 20, &[abs(ABS_Y, 448)])),
+            [vec![(WHEEL_HI, 1)], vec![(WHEEL_HI, 3)]]
+        );
+        assert!(at(&mut s, 30, &[release()]).is_empty());
+
+        // Without movement it still clicks.
+        at(&mut s, 50, &[abs(ABS_Y, 450)]);
+        press_at(&mut s, 100);
+        assert_eq!(shape(&at(&mut s, 110, &[release()])), click_frames(MIDDLE));
+    }
+
+    #[test]
+    fn a_disabled_application_emits_nothing_not_even_a_click() {
+        let mut s = scroller(Settings {
+            click_timeout: ms(300),
+            enabled: false,
+            ..settings()
+        });
+        s.set_click(Some(KeyCode::BTN_MIDDLE));
+        assert!(at(&mut s, 0, &[key(KeyCode::BTN_STYLUS, 1)]).is_empty());
+        assert!(at(&mut s, 10, &[release()]).is_empty());
+    }
+
+    #[test]
+    fn a_click_is_followed_by_a_scroll_and_by_another_click() {
+        let mut s = clicker(Some(KeyCode::BTN_MIDDLE));
+        press_at(&mut s, 0);
+        assert_eq!(shape(&at(&mut s, 10, &[release()])), click_frames(MIDDLE));
+
+        press_at(&mut s, 100);
+        assert_eq!(
+            shape(&at(&mut s, 120, &[abs(ABS_Y, 400)])),
+            [vec![(WHEEL_HI, 1)], vec![(WHEEL_HI, 119), (WHEEL, 1)]]
+        );
+        at(&mut s, 130, &[release()]);
+
+        at(&mut s, 150, &[abs(ABS_Y, 450)]);
+        press_at(&mut s, 200);
+        assert_eq!(shape(&at(&mut s, 210, &[release()])), click_frames(MIDDLE));
     }
 }

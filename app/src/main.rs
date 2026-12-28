@@ -4,7 +4,9 @@
 //! emitted by a virtual absolute mouse, which is first placed where the pen is.
 //! Assumes a single monitor.
 
+mod button_state;
 mod cli;
+mod click;
 mod config;
 mod device;
 mod focus;
@@ -17,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use evdev::{Device, EventSummary, uinput::VirtualDevice};
+use evdev::{Device, EventSummary, MiscCode, uinput::VirtualDevice};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -72,8 +74,9 @@ fn main() -> Result<()> {
 /// Scrolls with the pen until it fails. A pen failure is returned as `Some`,
 /// so the caller can look for the pen again; any other failure is fatal.
 ///
-/// The settings of the focused application are applied on each press of the
-/// scroll button, so a focus change during a scroll has no effect.
+/// The settings of the focused application, and whether the extension is
+/// suppressing the button's click, are read on each press of the scroll
+/// button, so a change during a scroll has no effect.
 fn serve(
     pen: &mut Device,
     mouse: &mut VirtualDevice,
@@ -87,8 +90,12 @@ fn serve(
         Err(error) => return Ok(Some(error)),
     };
     let geometry = Geometry::new(&info.x, &info.y, aspect)?;
-    let settings = config.resolve(args, None).settings;
+    let resolved = config.resolve(args, None);
+    let settings = resolved.settings;
     let button = settings.button;
+    let (enabled, except) = config.enabled_overview(args);
+    let (vendor, product) = (pen.input_id().vendor(), pen.input_id().product());
+    let mut serial = None;
     let mut scroller = PenScroller::new(geometry, settings, info.state);
 
     loop {
@@ -97,9 +104,24 @@ fn serve(
             Err(error) => return Ok(Some(error)),
         };
         for event in events {
+            // The extension needs the stylus to find GNOME's settings for it.
+            // The tool reports its serial when it comes into range.
+            if let EventSummary::Misc(_, MiscCode::MSC_SERIAL, value) = event.destructure()
+                && serial != Some(value)
+            {
+                serial = Some(value);
+                button_state::publish(&button_state::State {
+                    button,
+                    stylus: button_state::stylus_id(value, vendor, product),
+                    enabled,
+                    restore_interval: resolved.restore_interval,
+                    except: &except,
+                });
+            }
             if matches!(event.destructure(), EventSummary::Key(_, code, 1) if code == button) {
                 let app = focus::focused_app();
                 scroller.configure(config.resolve(args, app.as_deref()).settings);
+                scroller.set_click(click::click_button());
                 if app != *last_app {
                     info!(
                         app = app.as_deref().unwrap_or("(none)"),

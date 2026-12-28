@@ -24,6 +24,11 @@ if has_staged '*.rs' Cargo.toml '*/Cargo.toml' Cargo.lock; then
     cargo nextest run --workspace --no-tests pass || status=1
 fi
 
+if has_staged '*.js' scripts/test-extension.sh; then
+    echo "[pre-commit] extension: run tests..."
+    ./scripts/test-extension.sh || status=1
+fi
+
 if has_staged '*.md' '*.toml' '*.json' '*.yaml' '*.js' 'supply-chain/*'; then
     echo "[pre-commit] docs and config: check format..."
     ./scripts/format.sh --check || status=1
