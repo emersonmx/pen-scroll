@@ -10,7 +10,8 @@ just setup
 ```
 
 It enables the git hooks and installs the cargo tools (kache, bacon, nextest,
-audit and vet) and prettier, which formats the files that are not Rust.
+audit and vet), prettier, which formats the files that are not Rust, and
+commitlint, which checks the commit messages.
 
 ## Commands
 
@@ -35,6 +36,11 @@ problems.
 The pre-commit hook always looks for secrets and runs the other checks according
 to the staged files. `just check` also covers known vulnerabilities, which need
 the network.
+
+The commit-msg hook runs commitlint, configured in `.commitlintrc`: messages
+follow [Conventional Commits](https://www.conventionalcommits.org), such as
+`feat: add scroll mode and axis options`, with body lines of at most 100
+characters.
 
 ## Dependencies
 
