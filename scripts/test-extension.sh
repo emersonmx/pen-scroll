@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-cd "$(git rev-parse --show-toplevel)"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # The tests change GNOME settings, so they run with the memory backend of
 # GSettings and with every directory under a temporary one. The real settings
