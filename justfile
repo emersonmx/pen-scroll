@@ -8,11 +8,11 @@ setup:
 
 # Build the app in release mode
 build:
-    cargo build --release
+    ./scripts/build.sh
 
 # Run the app in debug mode
 run:
-    cargo run
+    ./scripts/run.sh
 
 # Run bacon, which re-checks the code on file changes
 watch *ARGS:
